@@ -1,0 +1,205 @@
+{
+  "Smoke": {
+    "names": [
+      "cos",
+      "view",
+      "height",
+      "forward",
+      "sun",
+      "facing",
+      "up",
+      "radial",
+      "density",
+      "profile",
+      "erosion",
+      "albedo",
+      "opacity",
+      "probe0",
+      "probe2",
+      "probe4",
+      "probe6",
+      "probe8",
+      "probe11",
+      "probe13",
+      "probe16",
+      "probe18",
+      "probe19"
+    ],
+    "fields": [
+      "g.angles.x",
+      "g.angles.y",
+      "g.angles.z",
+      "g.angles.w",
+      "g.shape.x",
+      "g.shape.y",
+      "g.shape.z",
+      "g.shape.w",
+      "g.material.x",
+      "g.material.y",
+      "g.material.z",
+      "g.material.w",
+      "g.opacity",
+      "column[0]",
+      "column[1]",
+      "column[2]",
+      "column[3]",
+      "column[4]",
+      "column[5]",
+      "column[6]",
+      "column[7]",
+      "column[8]",
+      "column[9]"
+    ],
+    "probes": [
+      [
+        "sun",
+        0.035,
+        "points[0]"
+      ],
+      [
+        "sun",
+        0.15,
+        "points[0]"
+      ],
+      [
+        "sun",
+        0.53,
+        "points[0]"
+      ],
+      [
+        "sun",
+        0.077,
+        "points[1]"
+      ],
+      [
+        "sun",
+        0.29,
+        "points[1]"
+      ],
+      [
+        "sun",
+        0.077,
+        "points[2]"
+      ],
+      [
+        "sun",
+        0.29,
+        "points[2]"
+      ],
+      [
+        "sun",
+        0.077,
+        "points[3]"
+      ],
+      [
+        "sun",
+        0.29,
+        "points[3]"
+      ],
+      [
+        "sun",
+        0.53,
+        "points[3]"
+      ]
+    ],
+    "training": {
+      "width": 24,
+      "layers": 2,
+      "epochs": 82,
+      "size": 4096,
+      "seed": 107,
+      "power": 1.0,
+      "reflect": true,
+      "solar": 3.0
+    },
+    "batches": [
+      "slice026.npz",
+      "slice027.npz",
+      "slice028.npz",
+      "slice029.npz",
+      "slice030.npz",
+      "slice031.npz",
+      "slice033.npz",
+      "slice034.npz"
+    ],
+    "rays": 3948248,
+    "cameras": 160
+  },
+  "Exhaust": {
+    "names": [
+      "cos",
+      "view",
+      "height",
+      "forward",
+      "sun",
+      "facing",
+      "up",
+      "radial",
+      "density",
+      "profile",
+      "erosion",
+      "albedo",
+      "width",
+      "separation",
+      "opacity",
+      "parallel",
+      "axial",
+      "probe9",
+      "probe12"
+    ],
+    "fields": [
+      "g.angles.x",
+      "g.angles.y",
+      "g.angles.z",
+      "g.angles.w",
+      "g.shape.x",
+      "g.shape.y",
+      "g.shape.z",
+      "g.shape.w",
+      "g.material.x",
+      "g.material.y",
+      "g.material.z",
+      "g.material.w",
+      "g.spread.x",
+      "g.spread.y",
+      "g.opacity",
+      "g.axis.x",
+      "g.axis.y",
+      "column[0]",
+      "column[1]"
+    ],
+    "probes": [
+      [
+        "sun",
+        0.21,
+        "face"
+      ],
+      [
+        "sun",
+        1.08,
+        "face"
+      ]
+    ],
+    "training": {
+      "width": 20,
+      "layers": 2,
+      "epochs": 78,
+      "size": 4096,
+      "seed": 107,
+      "power": 1.0,
+      "reflect": true,
+      "solar": 2.35
+    },
+    "batches": [
+      "relit032.npz",
+      "stream002.npz",
+      "stream003.npz",
+      "stream004.npz",
+      "stream005.npz",
+      "stream006.npz",
+      "stream017.npz"
+    ],
+    "rays": 2143087,
+    "cameras": 104
+  }
+}

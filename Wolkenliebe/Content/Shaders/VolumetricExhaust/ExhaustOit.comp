@@ -1,0 +1,102 @@
+// Weighted blended order-independent transparency, McGuire and Bavoil.
+
+#version 450
+
+#define SET_TEXTURE 1
+
+#include "../Common/Shared.glsl"
+#include "../Common/Camera.glsl"
+#include "../Common/Lighting.glsl"
+#include "../Clouds/Upscaling/VolumetricUpscalingCommon.glsl"
+#include "../Clouds/NeuralCloudCommon.glsl"
+#include "ComposeWithClouds.glsl"
+
+layout (local_size_x = 8, local_size_y = 8) in;
+
+layout (set = 2, binding = 0, Rgba16f) uniform image2D inputOutputColor;  // RGB is weighted radiance. Alpha is total weight.
+layout (set = 2, binding = 1, R8) uniform image2D inputTransmittance;
+layout (set = 2, binding = 2, R16f) uniform image2D inputOutputDepth;
+layout (set = 2, binding = 3, Rgba16f) uniform image2D inputOutputRefraction;
+layout (set = 2, binding = 4, Rg16f) uniform image2D inputInterval;  // Negative near distance and positive far distance permit a single max blend.
+
+layout (set = 2, binding = 5) uniform sampler2D samplerCloudColorFlip;
+layout (set = 2, binding = 6) uniform sampler2D samplerCloudColorFlop;
+layout (set = 2, binding = 7) uniform sampler2D samplerCloudDistanceFlip;
+layout (set = 2, binding = 8) uniform sampler2D samplerCloudDistanceFlop;
+layout (set = 2, binding = 9) uniform sampler2D samplerCloudAverageDensityFlip;
+layout (set = 2, binding = 10) uniform sampler2D samplerCloudAverageDensityFlop;
+
+layout(push_constant) uniform OitPushConsts
+{
+    int volumetricsRendered;
+    int volumetricHistoryInFlip;
+} oitPushConsts;
+
+void main()
+{
+    ivec2 dim = imageSize(inputOutputColor);
+    uvec2 screenCoords = gl_GlobalInvocationID.xy;
+
+    if (screenCoords.x >= dim.x || screenCoords.y >= dim.y)
+        return;
+
+    vec4 sampleColor = imageLoad(inputOutputColor, ivec2(screenCoords.xy));
+    float sampleTransmittance = imageLoad(inputTransmittance, ivec2(screenCoords.xy)).r;
+    float sampleDepth = imageLoad(inputOutputDepth, ivec2(screenCoords.xy)).r;
+    vec4 sampleDistortion = imageLoad(inputOutputRefraction, ivec2(screenCoords.xy));
+
+    vec4 resultColor  = vec4(0.0, 0.0, 0.0, 1.0);
+    float resultDepth = 0.0;
+    vec4 resultDistortion = vec4(0.0);
+
+    if (sampleColor.a > 0.0)
+    {
+        resultColor = vec4(sampleColor.rgb / sampleColor.a, sampleTransmittance);
+        resultDepth = sampleDepth / sampleColor.a;
+
+        if (oitPushConsts.volumetricsRendered > 0)
+        {
+            vec2 uv = (vec2(screenCoords) + vec2(0.5)) / vec2(dim);
+            vec4 cloudColor; float cloudDistance; float cloudAverageDensity;
+
+            if (oitPushConsts.volumetricHistoryInFlip > 0)
+            {
+                cloudColor = textureLod(samplerCloudColorFlip, uv, 0.0);
+                cloudDistance = ReadVolumetricDistanceFromHalf(textureLod(samplerCloudDistanceFlip, uv, 0.0).r);
+                cloudAverageDensity = textureLod(samplerCloudAverageDensityFlip, uv, 0.0).r;
+            }
+            else
+            {
+                cloudColor = textureLod(samplerCloudColorFlop, uv, 0.0);
+                cloudDistance = ReadVolumetricDistanceFromHalf(textureLod(samplerCloudDistanceFlop, uv, 0.0).r);
+                cloudAverageDensity = textureLod(samplerCloudAverageDensityFlop, uv, 0.0).r;
+            }
+
+            // The density sign tags trail history.
+            cloudAverageDensity = abs(cloudAverageDensity);
+
+            // Negative distance marks linear cloud radiance.
+            if (cloudDistance < 0.0)
+            {
+                cloudDistance = -cloudDistance;
+                if (sampleTransmittance < 1.0)
+                    cloudColor.rgb = NeuralCloudHighlightRolloff(cloudColor.rgb);
+            }
+
+            vec2 interval = imageLoad(inputInterval, ivec2(screenCoords.xy)).rg;
+            float exhaustStart = ReadVolumetricDistanceFromHalf(-interval.r);
+            float exhaustEnd = ReadVolumetricDistanceFromHalf(interval.g);
+            ComposeExhaustWithVolumetrics(cloudColor, cloudDistance, cloudAverageDensity, exhaustStart, exhaustEnd,
+                resultColor.a, resultColor.rgb);
+        }
+    }
+
+    if (sampleDistortion.a > 0.0)
+    {
+        resultDistortion = vec4(sampleDistortion.rgb / sampleDistortion.a, 0.0);
+    }
+
+    imageStore(inputOutputColor, ivec2(screenCoords.xy), resultColor);
+    imageStore(inputOutputDepth, ivec2(screenCoords.xy), vec4(resultDepth, vec3(0.0)));
+    imageStore(inputOutputRefraction, ivec2(screenCoords.xy), resultDistortion);
+}

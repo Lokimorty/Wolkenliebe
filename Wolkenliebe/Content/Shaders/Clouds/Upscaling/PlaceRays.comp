@@ -1,0 +1,179 @@
+#version 450
+
+// Ray placement follows "Creating the Atmospheric World of Red Dead Redemption 2", SIGGRAPH 2019.
+
+#define UPSCALING_BINDING_SET 2
+#include "UpscalingData.glsl"
+#include "VolumetricUpscalingCommon.glsl"
+#include "../../Common/Shared.glsl"
+#include "../../Common/Camera.glsl"
+#include "CloudHistory.glsl"
+
+#define PLACE_RAYS_DEPTH_THRESHOLD 0.1
+#define PLACE_RAYS_DIVISION_EPSILON 1e-15
+
+#define PLACE_RAYS_MAX_BLOCK_SIZE 16
+
+layout (local_size_x = 8, local_size_y = 8) in;
+
+layout (set = 1, binding = 0, R8) uniform image2D rayPlacementIndex;
+layout (set = 1, binding = 1, R8) uniform image2D rayPlacementTentativeIndex;
+layout (set = 1, binding = 2) uniform sampler2D samplerDepth;
+
+layout (constant_id = 0) const int repairPassSpecialization = 0;
+
+bool SimilarDepth(float depth, float referenceDepth)
+{
+    return abs(depth - referenceDepth) / max(referenceDepth, PLACE_RAYS_DIVISION_EPSILON) < PLACE_RAYS_DEPTH_THRESHOLD;
+}
+
+float GetPlacementDepth(ivec2 blockCoords, ivec2 pixelIndices, uvec2 multipliers, ivec2 screenMax)
+{
+    ivec2 pixelCoords = blockCoords * ivec2(multipliers) + pixelIndices;
+    return texelFetch(samplerDepth, min(pixelCoords, screenMax), 0).r;
+}
+
+uint LoadTentativeIndex(ivec2 blockCoords)
+{
+    return DecodeRayPlacementIndex(imageLoad(rayPlacementTentativeIndex, blockCoords).r);
+}
+
+ivec2 CloudPhase(ivec2 cell, uvec2 pitch)
+{
+    uvec2 phase = uvec2(uboCloudUpscaling.upscalingPixelIndices);
+    uvec2 region = uvec2(cell.yx) / pitch;
+    uvec2 shift = uvec2(cell.yx) - region * pitch;
+    uint cycle = uint(uboCloudUpscaling.ditheringNoiseDimensionsAndCycleNumber.w);
+    uint hash = region.x * 0x8da6b343u + region.y * 0xd8163841u + cycle * 0xcb1ab31fu;
+    hash = (hash ^ (hash >> 16u)) * 0x7feb352du;
+    hash ^= hash >> 15u;
+    uvec2 offset = (uvec2(hash >> 16u, hash & 65535u) * pitch) >> 16u;
+    shift = (hash & 1u) == 0u ? uvec2(pitch.x - shift.x, shift.y) : uvec2(shift.x, pitch.y - shift.y);
+    return ivec2(ModSafe(phase + shift + offset, pitch));
+}
+
+void main()
+{
+    ivec2 lowResDim = GetLowResolutionDimensions();
+    ivec2 upscalingBlockCoords = ivec2(gl_GlobalInvocationID.xy);
+
+    if (upscalingBlockCoords.x >= lowResDim.x || upscalingBlockCoords.y >= lowResDim.y)
+        return;
+
+    uvec2 upscalingMultipliers = uvec2(uboCloudUpscaling.upscalingMultipliers);
+
+    ivec2 maxOnScreenPixelCoords = ivec2(uboCloudUpscaling.screenResolution) - 1;
+
+    ivec2 initialPixelOffset = CloudPhase(upscalingBlockCoords, upscalingMultipliers);
+    uint initialOffsetIndex = uint(initialPixelOffset.x) + upscalingMultipliers.x * uint(initialPixelOffset.y);
+
+    // Depth repair can repeatedly skip the same pixel in a stationary view.
+    if (global.camera.simSpeed == 0.0)
+    {
+        vec2 center = (vec2(upscalingBlockCoords) + 0.5) * uboCloudUpscaling.upscalingMultipliers;
+        vec2 uv = center * uboCloudUpscaling.invScreenResolution;
+        vec3 direction = getWorldDirection(uv, global.camera.inverseProjection, global.camera.inverseView);
+        if (FixedCloudView(direction))
+        {
+            if (repairPassSpecialization <= 0)
+                imageStore(rayPlacementTentativeIndex, upscalingBlockCoords, vec4(EncodeRayPlacementIndex(initialOffsetIndex)));
+            if (repairPassSpecialization > 0)
+                imageStore(rayPlacementIndex, upscalingBlockCoords, vec4(EncodeRayPlacementIndex(initialOffsetIndex)));
+            return;
+        }
+    }
+
+    if (repairPassSpecialization <= 0)
+    {
+        ivec2 blockStartingPixelCoords = upscalingBlockCoords * ivec2(upscalingMultipliers);
+        uint chosenOffsetIndex = initialOffsetIndex;
+
+        float blockDepths[PLACE_RAYS_MAX_BLOCK_SIZE];
+        float minBlockDepth = 1e30;
+        float maxBlockDepth = -1e30;
+
+        uint upscalingPixelCount = upscalingMultipliers.x * upscalingMultipliers.y;
+
+        for (uint pixelIndex = 0u; pixelIndex < upscalingPixelCount; pixelIndex++)
+        {
+            ivec2 subPixelCoords = blockStartingPixelCoords + GridCell(pixelIndex, int(upscalingMultipliers.x));
+            float subPixelDepth = texelFetch(samplerDepth, min(subPixelCoords, maxOnScreenPixelCoords), 0).r;
+
+            blockDepths[pixelIndex] = subPixelDepth;
+            minBlockDepth = min(minBlockDepth, subPixelDepth);
+            maxBlockDepth = max(maxBlockDepth, subPixelDepth);
+        }
+
+        bool minCovered = false, maxCovered = false, initialRepresented = false;
+        float initialDepth = blockDepths[chosenOffsetIndex];
+
+        for (int u = -1; u <= 1; u++)
+        {
+            for (int v = -1; v <= 1; v++)
+            {
+                ivec2 neighbourBlockCoords = clamp(upscalingBlockCoords + ivec2(u, v), ivec2(0), lowResDim - 1);
+                float neighbourDepth = GetPlacementDepth(neighbourBlockCoords, CloudPhase(neighbourBlockCoords, upscalingMultipliers), upscalingMultipliers, maxOnScreenPixelCoords);
+
+                minCovered = minCovered || SimilarDepth(neighbourDepth, minBlockDepth);
+                maxCovered = maxCovered || SimilarDepth(neighbourDepth, maxBlockDepth);
+
+                if (u != 0 || v != 0)
+                {
+                    initialRepresented = initialRepresented || SimilarDepth(neighbourDepth, initialDepth);
+                }
+            }
+        }
+
+        bool overridePlacement = !minCovered || !maxCovered;
+
+        overridePlacement = overridePlacement && initialRepresented;
+
+        if (overridePlacement)
+        {
+            float targetDepth = !minCovered ? minBlockDepth : maxBlockDepth;
+
+            for (uint subPixelIndex = 0u; subPixelIndex < upscalingPixelCount; subPixelIndex++)
+            {
+                if (SimilarDepth(blockDepths[subPixelIndex], targetDepth))
+                {
+                    chosenOffsetIndex = subPixelIndex;
+                    break;
+                }
+            }
+        }
+
+        imageStore(rayPlacementTentativeIndex, upscalingBlockCoords, vec4(EncodeRayPlacementIndex(chosenOffsetIndex)));
+        return;
+    }
+
+    uint tentativeIndex = LoadTentativeIndex(upscalingBlockCoords);
+
+    if (tentativeIndex == initialOffsetIndex)
+    {
+        imageStore(rayPlacementIndex, upscalingBlockCoords, vec4(EncodeRayPlacementIndex(tentativeIndex)));
+        return;
+    }
+
+    float initialDepth = GetPlacementDepth(upscalingBlockCoords, initialPixelOffset, upscalingMultipliers, maxOnScreenPixelCoords);
+    bool initialCovered = false;
+
+    for (int u = -1; u <= 1; u++)
+    {
+        for (int v = -1; v <= 1; v++)
+        {
+            ivec2 neighbourBlockCoords = clamp(upscalingBlockCoords + ivec2(u, v), ivec2(0), lowResDim - 1);
+
+            if (neighbourBlockCoords == upscalingBlockCoords)
+                continue;
+
+            uint neighbourIndex = LoadTentativeIndex(neighbourBlockCoords);
+            ivec2 neighbourPixelIndices = GridCell(neighbourIndex, int(upscalingMultipliers.x));
+            float neighbourDepth = GetPlacementDepth(neighbourBlockCoords, neighbourPixelIndices, upscalingMultipliers, maxOnScreenPixelCoords);
+
+            initialCovered = initialCovered || SimilarDepth(neighbourDepth, initialDepth);
+        }
+    }
+
+    uint finalOffsetIndex = initialCovered ? tentativeIndex : initialOffsetIndex;
+    imageStore(rayPlacementIndex, upscalingBlockCoords, vec4(EncodeRayPlacementIndex(finalOffsetIndex)));
+}

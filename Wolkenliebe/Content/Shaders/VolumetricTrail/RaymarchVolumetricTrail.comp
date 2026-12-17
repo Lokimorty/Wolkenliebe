@@ -1,0 +1,789 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+#define CELESTIAL_SHADOWS_DISABLE_SELF_SHADOWING
+
+#include "../Common/Shared.glsl"
+#include "../Common/Camera.glsl"
+#include "../Common/CelestialShadows.glsl"
+#include "../Clouds/ScatteringFunctions.glsl"
+#include "../Atmosphere/AtmosphereData.glsl"
+
+#define ATMOSPHERE_DATA_SET 5
+#include "../Atmosphere/AtmosphereDataUbo.glsl"
+#include "../Atmosphere/AtmosphereFunctions.glsl"
+#include "../Clouds/ShadowVolume/ShadowVolume.glsl"
+#define UPSCALING_BINDING_SET 3
+#define UPSCALING_DATA_BLOCK_NAME VolumetricTrailUpscaling
+#define UPSCALING_DATA_INSTANCE_NAME uboVolumetricTrailUpscaling
+#include "../Clouds/Upscaling/UpscalingData.glsl"
+#include "../Clouds/Upscaling/VolumetricUpscalingCommon.glsl"
+#include "SegmentData.glsl"
+#include "NeuralTrailLighting.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const int noiseAntiTilingSpecialization = 1;
+layout(constant_id = 1) const int debugModeSpecialization = 0;
+layout(constant_id = 2) const int volumeCachesSpecialization = 1;
+layout(constant_id = 3) const float explosionStepSizeSpecialization = 0.25;
+layout(constant_id = 4) const int explosionCapacitySpecialization = 2048;
+layout(constant_id = 5) const int explosionsSpecialization = 1;
+layout(constant_id = 6) const int selfShadowSamplesSpecialization = 1;
+
+#define SEGMENT_DEBUG_MODE_NONE 0
+#define SEGMENT_DEBUG_MODE_STEP_COUNT 1
+#define SEGMENT_DEBUG_MODE_NOISE_SAMPLE_COUNT 2
+#define SEGMENT_DEBUG_MODE_SEGMENT_SAMPLE_COUNT 3
+#define SEGMENT_DEBUG_MODE_VOLUME_CACHE_SAMPLE_COUNT 4
+#define SEGMENT_EARLY_EXIT_TRANSMITTANCE_THRESHOLD 1.0 / 255.0
+#define MAX_SEGMENT_RAYMARCHING_ITERATIONS 2048
+#define ADAPTIVE_STEP_SIZE_RADIUS_FRACTION 0.075
+#define SEGMENT_NOISE_MIP_DETAIL_BIAS 0.25
+#define SEGMENT_GOLDEN_RATIO_FRACTIONAL_PART 0.61803398875
+#define LOW_TRANSMITTANCE_SAMPLING_REDUCTION true
+#define LOW_TRANSMITTANCE_MAX_STEP_SIZE_SCALE 2.0
+#define SEGMENT_EXPLOSION_HEAT_PROFILE_WEIGHT 0.6
+#define SEGMENT_EXPLOSION_HEAT_NOISE_WEIGHT 1.1
+
+vec3 GetExplosionHeatColor(float heat)
+{
+    const vec3 emberColor = vec3(0.35, 0.03, 0.0);
+    const vec3 flameColor = vec3(1.0, 0.32, 0.04);
+    const vec3 coreColor = vec3(1.0, 0.86, 0.58);
+    vec3 heatColor = mix(emberColor, flameColor, smoothstep(0.0, 0.5, heat));
+    heatColor = mix(heatColor, coreColor, smoothstep(0.55, 1.0, heat));
+    return heatColor * (heat * heat);
+}
+
+layout(set = 1, binding = 0, Rgba16f) uniform image2D screenColor;
+layout(set = 1, binding = 1, Rg16f) uniform image2D resultMotionVectors;
+layout(set = 1, binding = 2, R16f) uniform image2D resultDistance;
+layout(set = 1, binding = 3, R16f) uniform image2D resultAverageDensity;
+
+layout(set = 1, binding = 4) uniform sampler2D samplerDepth;
+
+layout(set = 1, binding = 5) uniform sampler3D volumeCacheShapeAtlas;
+layout(set = 1, binding = 6) uniform sampler3D volumeCacheMotionAtlas;
+layout(set = 1, binding = 7) uniform sampler3D volumeCacheColorAtlas;
+layout(set = 1, binding = 8) uniform sampler3D volumeCacheProfileAtlas;
+
+layout(set = 1, binding = 9) uniform sampler2DArray shadowCascadeMomentsA;
+layout(set = 1, binding = 10) uniform sampler2DArray shadowCascadeMomentsB;
+
+layout(set = 1, binding = 11) uniform sampler3D noiseTexture;
+layout(set = 1, binding = 12) uniform sampler3D explosionNoiseTexture;
+
+layout(std140, set = 1, binding = 13) uniform ParamsBuffer { SegmentParams segmentParams; };
+
+#include "TrailProfileSampling.glsl"
+
+layout(set = 1, binding = 14, std430) readonly buffer SegmentBuffer { Segment segments[]; };
+
+layout(set = 1, binding = 15, std430) readonly buffer VoxelDataBuffer { ivec2 voxelData[]; };
+
+layout(set = 1, binding = 16, std430) readonly buffer VoxelSegmentIdsBuffer { int voxelSegmentIds[]; };
+
+layout(set = 1, binding = 17, std430) readonly buffer SegmentMotionBuffer { SegmentMotion segmentMotions[]; };
+
+layout(set = 1, binding = 18, std430) readonly buffer VolumeCacheCellMappingBuffer { int volumeCacheCellMapping[]; };
+layout(set = 1, binding = 19, std430) readonly buffer ExplosionShapeBuffer { ExplosionShape explosionShapes[]; };
+layout(set = 1, binding = 20, std430) buffer VolumeCacheColumnReachBuffer { uint volumeCacheColumnReach[]; };
+
+void RecordVolumeCacheReach(ivec2 columnCoordinates, int slice)
+{
+    int columnIndex = columnCoordinates.x + columnCoordinates.y * segmentParams.voxelGridDimensions.x;
+    uint reach = uint(slice + 1);
+    if (reach > volumeCacheColumnReach[columnIndex])
+        atomicMax(volumeCacheColumnReach[columnIndex], reach);
+}
+
+layout(set = 2, binding = 0) uniform sampler2DArray transmittanceLut;
+layout(set = 2, binding = 1) uniform sampler3D aerialPerspectiveColorRGBTransmittanceRLut;
+layout(set = 2, binding = 2) uniform sampler3D aerialPerspectiveTransmittanceGBLut;
+layout(set = 2, binding = 3) uniform sampler2D aerialRangeLut;
+layout(set = 2, binding = 4) uniform sampler2DArray multipleScatteringLut;
+layout(set = 2, binding = 7) uniform sampler2DArray ambientLut;
+
+layout(set = 4, binding = 0) uniform sampler3D shadowVolume;
+layout(set = 4, binding = 1) uniform sampler3D ambientVolume;
+layout(set = 4, binding = 2) uniform ShadowVolume
+{
+    mat4 volumeToWorld;
+    mat4 worldToVolume;
+
+    vec4 volumeOrigin;
+
+    float bottomVolumeRadius;
+    float topVolumeRadius;
+    float padding0;
+} uboShadowVolume;
+
+#include "TrailNoiseSampling.glsl"
+
+vec3 GetVolumeCacheAtlasCoordinates(vec3 position, int voxelIndex, int volumeCacheIndex)
+{
+    ivec3 voxelCoordinates = GetCoarseGridCoordinates(uint(voxelIndex), segmentParams.voxelGridDimensions.xyz);
+    vec3 localCoordinates = GetVoxelLocalCoordinates(segmentParams, position, voxelCoordinates);
+    vec3 atlasVoxelCoordinates = vec3(GetVolumeCacheAtlasOrigin(segmentParams, volumeCacheIndex)) + vec3(0.5) +
+        localCoordinates * float(GetVolumeCacheResolution(segmentParams, volumeCacheIndex) - 1);
+    return atlasVoxelCoordinates / vec3(textureSize(volumeCacheShapeAtlas, 0));
+}
+
+TrailProfileSample SampleVolumeCache(vec3 position, int voxelIndex, int volumeCacheIndex)
+{
+    vec3 atlasCoordinates = GetVolumeCacheAtlasCoordinates(position, voxelIndex, volumeCacheIndex);
+    vec4 shape = textureLod(volumeCacheShapeAtlas, atlasCoordinates, 0.0);
+    vec4 motion = textureLod(volumeCacheMotionAtlas, atlasCoordinates, 0.0);
+    vec4 color = textureLod(volumeCacheColorAtlas, atlasCoordinates, 0.0);
+
+    TrailProfileSample profileSample = GetEmptyTrailProfileSample(position);
+    profileSample.dimensionalProfile = textureLod(volumeCacheProfileAtlas, atlasCoordinates, 0.0).x;
+    profileSample.noiseScale = max(shape.x, 1e-6);
+    profileSample.weightedSegmentRadius = shape.y;
+    profileSample.closestSurfaceRadius = shape.z;
+    profileSample.densityMultiplier = shape.w;
+    profileSample.previousPosition = position + motion.xyz;
+    profileSample.emissionIntensity = motion.w;
+    profileSample.color = color.rgb;
+    profileSample.vertexDensityMultiplier = color.w;
+    return profileSample;
+}
+
+float GetViewNoiseMipSharpening()
+{
+    vec2 upscalingMultipliers = uboVolumetricTrailUpscaling.upscalingMultipliers;
+    return SEGMENT_NOISE_MIP_DETAIL_BIAS / max(upscalingMultipliers.x, upscalingMultipliers.y);
+}
+
+#include "ExplosionVolumeProfile.glsl"
+#include "ExplosionVolumeShading.glsl"
+
+TrailProfileSample SampleDimensionalProfile(vec3 position, int segmentBaseIndex, int voxelIndex,
+    ivec2 voxelInfo, float segmentSelectionOffset, bool canSampleVolumeCache, out ExplosionProfileSample explosion,
+    inout float segmentSampleCount, inout vec3 volumeCacheSampleCount)
+{
+    explosion = GetEmptyExplosionProfileSample(position);
+
+    int segmentCount = GetVoxelSegmentCount(voxelInfo);
+
+    if (segmentCount <= 0)
+    {
+        TrailProfileSample emptySample = GetEmptyTrailProfileSample(position);
+        emptySample.surfaceDistance = 1e38;
+        return emptySample;
+    }
+
+    int explosionCount = explosionsSpecialization > 0 ? GetVoxelExplosionCount(voxelInfo) : 0;
+    int trailCount = segmentCount - explosionCount;
+
+    int subsetRange = trailCount;
+    int subsetCount = trailCount;
+    if (volumeCachesSpecialization > 0)
+    {
+        int volumeCacheIndex = volumeCacheCellMapping[voxelIndex];
+        if (volumeCacheIndex >= 0 && canSampleVolumeCache)
+        {
+            volumeCacheSampleCount += vec3(equal(ivec3(GetVolumeCacheResolution(segmentParams, volumeCacheIndex)),
+                ivec3(VOLUME_CACHE_LARGE_RESOLUTION, VOLUME_CACHE_SMALL_RESOLUTION, VOLUME_CACHE_TINY_RESOLUTION)));
+            return SampleVolumeCache(position, voxelIndex, volumeCacheIndex);
+        }
+
+        if (segmentCount >= segmentParams.volumeCacheMinimumSegmentCount)
+            subsetCount = min(trailCount, segmentParams.volumeCacheFallbackSegmentSampleCount);
+    }
+
+    TrailProfileAccumulator accumulator;
+    InitializeTrailProfileAccumulator(accumulator);
+
+    for (int sampleIndex = 0; sampleIndex < subsetCount; sampleIndex++)
+    {
+        int localSegmentIndex = sampleIndex;
+        if (subsetRange > subsetCount)
+        {
+            float listFraction = fract(segmentSelectionOffset + float(sampleIndex) / float(subsetCount));
+            localSegmentIndex = min(int(listFraction * float(subsetRange)), subsetRange - 1);
+        }
+
+        int segmentIndex = segmentBaseIndex + voxelSegmentIds[voxelInfo.y + localSegmentIndex];
+        segmentSampleCount += 1.0;
+        vec4 segmentStart = segments[segmentIndex].start;
+        vec4 segmentEnd = segments[segmentIndex].end;
+        vec4 segmentProperties = segments[segmentIndex].properties;
+        SegmentAxisSample axisSample = GetSegmentAxisSample(position, segmentStart, segmentEnd);
+        float lifetimeFade = mix(segmentProperties.y, segmentProperties.w, axisSample.fraction);
+        float normalizedDistance;
+        if (AccumulateSegmentCapsule(axisSample, axisSample.radius, max(segmentStart.w, segmentEnd.w), lifetimeFade,
+            accumulator, normalizedDistance))
+        {
+            float weight = AccumulateSegmentInterior(position, segments[segmentIndex], segmentMotions[segmentIndex],
+                axisSample, normalizedDistance, lifetimeFade, 1.0, accumulator);
+            NeuralTrailAccumulateSegment(segmentEnd.xyz - segmentStart.xyz, axisSample.radialOffset / axisSample.radius,
+                weight);
+        }
+    }
+
+    float explosionWeight = SampleExplosionProfile(position, segmentBaseIndex, voxelInfo, trailCount,
+        segmentCount, accumulator, segmentSampleCount, explosion);
+
+    TrailProfileSample trail = FinishTrailProfile(position, accumulator);
+    if (subsetCount < subsetRange)
+        trail.surfaceDistance = 0.0;
+
+    if (explosionWeight > 0.0)
+    {
+        float inverseTotalDensityWeight = 1.0 / (accumulator.totalDensityWeight + explosionWeight);
+        trail.weightedSegmentRadius = accumulator.accumulatedSegmentRadius * inverseTotalDensityWeight;
+        trail.vertexDensityMultiplier = accumulator.accumulatedVertexDensityMultiplier * inverseTotalDensityWeight;
+        trail.stepSizeScale = accumulator.accumulatedStepSizeScale * inverseTotalDensityWeight;
+    }
+
+    return trail;
+}
+
+float SampleDensity(vec3 position, float stepLength, vec3 planetPosition, int segmentBaseIndex, int voxelIndex,
+    ivec2 voxelInfo, float segmentSelectionOffset, bool canSampleVolumeCache,
+    out float dimensionalProfile, out float noiseProfile, out float weightedSegmentRadius,
+    out float closestSurfaceRadius, out float surfaceDistance, out vec3 previousPosition, out vec3 color,
+    out float vertexDensityMultiplier, out float stepSizeScale, out vec3 emission,
+    inout float noiseSampleCount, inout float segmentSampleCount, inout vec3 volumeCacheSampleCount,
+    bool cameraSample, float fireLightWeight, out float smokeFraction)
+{
+    smokeFraction = 0.0;
+    noiseProfile = 0.0;
+    emission = vec3(0.0);
+
+    ExplosionProfileSample explosion;
+    TrailProfileSample trail = SampleDimensionalProfile(position, segmentBaseIndex, voxelIndex,
+        voxelInfo, segmentSelectionOffset, canSampleVolumeCache, explosion, segmentSampleCount,
+        volumeCacheSampleCount);
+    float trailProfile = trail.dimensionalProfile;
+    float trailNoiseScale = trail.noiseScale;
+    float trailDensityMultiplier = trail.densityMultiplier;
+    vec2 trailGlow = vec2(trail.emissionIntensity, segmentParams.trailEmissionIntensity > 0.0 ?
+        clamp(trail.emissionIntensity / segmentParams.trailEmissionIntensity, 0.0, 1.0) : 0.0);
+    weightedSegmentRadius = trail.weightedSegmentRadius;
+    closestSurfaceRadius = trail.closestSurfaceRadius;
+    surfaceDistance = trail.surfaceDistance;
+    previousPosition = trail.previousPosition;
+    color = trail.color;
+    vertexDensityMultiplier = trail.vertexDensityMultiplier;
+    stepSizeScale = trail.stepSizeScale;
+    dimensionalProfile = max(trailProfile, explosion.profile);
+
+    if (dimensionalProfile <= 0.0)
+        return 0.0;
+
+    float trailDensity = 0.0;
+    if (trailProfile > 0.0)
+    {
+        float unusedDetail;
+        float trailNoise = SampleInterpolatedNoise(position, trailNoiseScale, vec3(0.0), 0.0, vec3(0.0),
+            SEGMENT_NOISE_FLOW_PERIODS_PER_LOOP, noiseSampleCount, 0.0, unusedDetail, 0.0, stepLength,
+            GetViewNoiseMipSharpening(), false);
+        trailDensity = ApplyErosion(trailNoise, trailProfile, segmentParams.erosionMaxDepth,
+            segmentParams.erosionEdgeSharpness, noiseProfile) * trailDensityMultiplier;
+        float coreDepth = clamp(trailProfile * SEGMENT_EXPLOSION_HEAT_PROFILE_WEIGHT +
+            noiseProfile * SEGMENT_EXPLOSION_HEAT_NOISE_WEIGHT, 0.0, 1.0);
+        emission = trailGlow.x * GetExplosionHeatColor(coreDepth * trailGlow.y);
+        if (explosionsSpecialization > 0 && cameraSample)
+            emission += GetTrailFireLight(position, trailDensityMultiplier) * color;
+    }
+
+    if (explosionsSpecialization == 0 || explosion.profile <= 0.0)
+        return trailDensity;
+
+    return AddExplosionGas(position, planetPosition, segmentBaseIndex, explosion, trailProfile, trailDensity,
+        weightedSegmentRadius, cameraSample, fireLightWeight, dimensionalProfile, noiseProfile, previousPosition,
+        color, emission, noiseSampleCount, smokeFraction);
+}
+
+bool HasCloudShadowVolume()
+{
+    return global.lighting.cloudShadowVolumeHandle >= 0 && uboShadowVolume.bottomVolumeRadius > 0.0 &&
+        uboShadowVolume.topVolumeRadius > uboShadowVolume.bottomVolumeRadius;
+}
+
+float SunThroughClouds(vec3 position, vec3 planet, vec3 sun)
+{
+    if (!HasCloudShadowVolume())
+        return 1.0;
+
+    vec3 samplePoint;
+    if (!GetShadowVolumeSamplePosition(position, planet, sun, uboShadowVolume.bottomVolumeRadius,
+            uboShadowVolume.topVolumeRadius, samplePoint))
+        return 1.0;
+
+    float depth = SampleShadowVolumeDensity(samplePoint, planet, shadowVolume, uboShadowVolume.bottomVolumeRadius,
+        uboShadowVolume.topVolumeRadius, uboShadowVolume.volumeOrigin.xyz, mat3(uboShadowVolume.worldToVolume));
+    return exp(-max(0.0, depth));
+}
+
+float GetDitheredRaymarchStepSize(float unditheredStepSize, float previousUnditheredStepSize,
+    float rayDitheringNoise, bool resetDitherOffset)
+{
+    float ditherOffset = unditheredStepSize * rayDitheringNoise;
+
+    if (resetDitherOffset)
+        return ditherOffset;
+
+    float previousDitherOffset = previousUnditheredStepSize * rayDitheringNoise;
+    return max(unditheredStepSize + ditherOffset - previousDitherOffset, unditheredStepSize * 0.25);
+}
+
+struct Layer
+{
+    vec4 weight;
+    vec4 shape;
+    vec4 properties;
+    vec4 moments;
+    vec2 direction;
+    float spacing;
+    vec4 depths;
+    float first;
+    float amount;
+};
+
+Layer EmptyLayer()
+{
+    return Layer(vec4(0), vec4(0), vec4(0), vec4(0), vec2(0), 0.0, vec4(0), 0.0, 0.0);
+}
+
+void Gather(inout Layer layer, vec3 scatter, vec3 offset, vec3 axis,
+    float share, float depth, float density, float profile, float erosion,
+    float radius, float spacing, float distance, vec3 view, vec3 sun, vec3 up)
+{
+    if (layer.amount == 0.0)
+        layer.first = distance;
+    float d = distance - layer.first;
+    float w = share * dot(scatter, vec3(1.0 / 3.0));
+    layer.amount += share;
+    layer.weight += vec4(scatter * share, w);
+    layer.shape += vec4(dot(offset, sun), -dot(offset, view), dot(offset, up), length(offset)) * w;
+    layer.properties += vec4(density, profile, erosion, radius) * w;
+    layer.moments += vec4(d, d*d, d*depth, depth) * w;
+    layer.direction += abs(vec2(dot(axis, sun), dot(axis, view))) * w;
+    layer.spacing += spacing * w;
+}
+
+struct Gas
+{
+    vec3 centre;
+    vec3 face;
+    float radius;
+    float stepLength;
+    vec4 angles;
+    vec4 shape;
+    vec4 material;
+    vec2 spread;
+    float opacity;
+    vec2 axis;
+    vec3 points[4];
+};
+
+Gas ResolveLayer(Layer layer, vec3 view, vec3 sun, vec3 up, bool explosion)
+{
+    Gas volume;
+    float inverse = 1.0 / max(1.0e-10, layer.weight.w);
+    vec4 matter = layer.properties * inverse;
+    vec4 moments = layer.moments * inverse;
+    float radius = max(matter.w, 0.001);
+    float mean = moments.x;
+    float front = moments.z / max(moments.w, 1.0e-6);
+    float width = sqrt(max(0.0, moments.y - mean * mean));
+    float cosine = dot(view, sun);
+    volume.radius = radius;
+    volume.centre = view * (layer.first + mean);
+    volume.face = view * (layer.first + front);
+    volume.stepLength = layer.spacing * inverse;
+    volume.angles = vec4(cosine, dot(view, up), dot(sun, up), -log(max(0.02, 1.02 - cosine)));
+    volume.shape = layer.shape * inverse;
+    volume.material = vec4(log(1.0 + radius * matter.x), matter.yz, layer.weight.w / max(1.0e-10, layer.amount));
+    volume.spread = vec2(log(1.0 + 8.0 * width / radius), log(1.0 + 8.0 * (mean - front) / radius));
+    volume.opacity = layer.amount;
+    volume.axis = layer.direction * inverse;
+    if (explosion)
+    {
+        for (int i = 0; i < 4; ++i)
+            volume.points[i] = view * layer.depths[i];
+    }
+    return volume;
+}
+
+float GasAhead(vec3 position, Gas volume, vec3 planet, int base, float jitter,
+    inout float noise, inout float segmentsSeen, inout vec3 cache)
+{
+    bool inside;
+    ivec3 cell = GetVoxelCoordinates(segmentParams, position, inside);
+    if (cell.x < 0)
+        return 0.0;
+    int voxel = GetVoxelIndex(cell, segmentParams.voxelGridDimensions.xyz);
+    ivec2 info = voxelData[voxel];
+    if (info.x <= 0)
+        return 0.0;
+    float profile, erosion, size, nearest, gap, multiplier, scale, smokeFraction;
+    vec3 previous, color, emission;
+    SampleDensity(position, volume.stepLength, planet, base, voxel, info, jitter,
+        inside, profile, erosion, size, nearest, gap, previous, color, multiplier, scale, emission,
+        noise, segmentsSeen, cache, false, 0.0, smokeFraction);
+
+    return erosion == 0.0 ? 0.0 : smoothstep(-0.17, 0.17, erosion);
+}
+
+#include "../Clouds/Inference.glsl"
+#include "Smoke.glsl"
+#include "Exhaust.glsl"
+
+vec4 RaymarchPlume(vec3 worldViewDir, ivec2 voxelColumnCoords, vec3 planetPosition, vec3 lightDirection,
+    float maxDistance, float rayDitheringNoise, float mainSegmentSelectionNoise,
+    int segmentBaseIndex, out float averageDistance,
+    out vec3 previousAveragePosition, out vec3 skyAmbientComponent, out vec3 emission, out float averageDensity,
+    out float stepCount, out float noiseSampleCount, out float segmentSampleCount, out vec3 volumeCacheSampleCount)
+{
+    float fraction = mix(0.06, 0.94, mainSegmentSelectionNoise);
+    vec4 levels = 0.25 * (vec4(0.0, 1.0, 2.0, 3.0) + fraction);
+    Layer smoke = EmptyLayer();
+    Layer exhaust = EmptyLayer();
+    float cosViewSun = dot(worldViewDir, lightDirection);
+    vec3 up = -planetPosition / max(length(planetPosition), 1e-6);
+    float sunPhaseFunction = NeuralCloudPhase(cosViewSun);
+    g_neuralTrailGroundComponent = vec3(0.0);
+
+    vec3 plumeInscatter = vec3(0.0); float transmittance = 1.0; skyAmbientComponent = vec3(0.0);
+    emission = vec3(0.0);
+    float totalWeight = 0.0;
+    averageDistance = 0.0; previousAveragePosition = vec3(0.0);
+    averageDensity = 0.0;
+    stepCount = 0.0;
+    noiseSampleCount = 0.0;
+    segmentSampleCount = 0.0;
+    volumeCacheSampleCount = vec3(0.0);
+
+    float emptyCellSkipDistance = 0.0;
+    float surfaceSkipDistance = 0.0;
+    float previousUnditheredStepSize = segmentParams.minStepSize;
+    float adaptiveStepSize = 0.0;
+    float viewDepthPerRayUnit = -(global.camera.view * vec4(worldViewDir, 0.0)).z;
+    float currentDistance = SegmentVoxelNearDistance() / viewDepthPerRayUnit;
+
+    for (int i = 0; i < MAX_SEGMENT_RAYMARCHING_ITERATIONS; i++)
+    {
+        float unditheredStepSize = max(segmentParams.minStepSize, adaptiveStepSize);
+
+        float currentStepSize = GetDitheredRaymarchStepSize(unditheredStepSize, previousUnditheredStepSize,
+            rayDitheringNoise, i == 0 || emptyCellSkipDistance > 0.0);
+        previousUnditheredStepSize = unditheredStepSize;
+        if (surfaceSkipDistance > currentStepSize)
+        {
+            currentStepSize = surfaceSkipDistance;
+            previousUnditheredStepSize = 0.0;
+        }
+        surfaceSkipDistance = 0.0;
+        currentDistance += currentStepSize;
+        stepCount += 1.0;
+
+        if (currentDistance > maxDistance)
+        {
+            float distanceSkipped = currentDistance - maxDistance;
+            currentDistance = maxDistance;
+            currentStepSize -= distanceSkipped;
+            i = MAX_SEGMENT_RAYMARCHING_ITERATIONS;
+        }
+
+        vec3 currentPosition = worldViewDir * currentDistance;
+
+        emptyCellSkipDistance = 0.0;
+        int voxelSlice = GetVoxelSlice(segmentParams, currentDistance * viewDepthPerRayUnit);
+
+        int voxelIndex = GetVoxelIndex(ivec3(voxelColumnCoords, voxelSlice), segmentParams.voxelGridDimensions.xyz);
+        ivec2 voxelInfo = voxelData[voxelIndex];
+
+        if (voxelInfo.x < 0)
+        {
+            adaptiveStepSize = 0.0;
+            emptyCellSkipDistance = GetEmptyCellSkipDistance(segmentParams, voxelSlice, voxelInfo.x, currentDistance,
+                viewDepthPerRayUnit);
+            currentDistance += emptyCellSkipDistance;
+            continue;
+        }
+
+        float dimensionalProfile; float noiseProfile;
+        float weightedSegmentRadius; float closestSurfaceRadius; float surfaceDistance; vec3 previousSamplePosition;
+        vec3 sampleColor; float vertexDensityMultiplier; float stepSizeScale; vec3 sampleEmission;
+        float fireLightWeight = GetExplosionFireLightWeight(transmittance);
+        float smokeFraction;
+        NeuralTrailResetGeometry();
+        float density = SampleDensity(currentPosition, currentStepSize, planetPosition, segmentBaseIndex,
+                            voxelIndex, voxelInfo, mainSegmentSelectionNoise, true, dimensionalProfile, noiseProfile,
+                            weightedSegmentRadius, closestSurfaceRadius, surfaceDistance, previousSamplePosition,
+                            sampleColor, vertexDensityMultiplier, stepSizeScale, sampleEmission, noiseSampleCount,
+                            segmentSampleCount, volumeCacheSampleCount, true, fireLightWeight, smokeFraction);
+        mainSegmentSelectionNoise = fract(mainSegmentSelectionNoise + SEGMENT_GOLDEN_RATIO_FRACTIONAL_PART);
+
+        float adaptiveSegmentRadius = weightedSegmentRadius;
+        if (closestSurfaceRadius > 0.0)
+            adaptiveSegmentRadius = min(adaptiveSegmentRadius, closestSurfaceRadius);
+        bool explosionGas = IsExplosionGasSample(stepSizeScale);
+        adaptiveStepSize = adaptiveSegmentRadius > 0.0 ?
+            stepSizeScale * (ADAPTIVE_STEP_SIZE_RADIUS_FRACTION * adaptiveSegmentRadius +
+            currentDistance * segmentParams.stepSizeDistanceScale) /
+            mix(1.0, vertexDensityMultiplier, 0.5) : 0.0;
+        adaptiveStepSize *= GetExplosionEmptyStepGrowth(density, dimensionalProfile, noiseProfile, stepSizeScale);
+        if (LOW_TRANSMITTANCE_SAMPLING_REDUCTION && !explosionGas)
+        {
+            adaptiveStepSize *= min(1.0 / max(transmittance, SEGMENT_EARLY_EXIT_TRANSMITTANCE_THRESHOLD),
+                LOW_TRANSMITTANCE_MAX_STEP_SIZE_SCALE);
+        }
+        if (surfaceDistance > 0.0)
+        {
+            float cellExitDistance = GetSliceViewDepth(segmentParams, float(voxelSlice + 1)) / viewDepthPerRayUnit -
+                currentDistance;
+            surfaceSkipDistance = min(surfaceDistance, cellExitDistance);
+        }
+
+        if (density > 0.0)
+        {
+            float stepTransmittance = BeerAbsorption(density * currentStepSize);
+            float integrationWeight = transmittance * (1.0 - stepTransmittance);
+            float remainingTransmittance = transmittance * stepTransmittance;
+            float share = remainingTransmittance <= SEGMENT_EARLY_EXIT_TRANSMITTANCE_THRESHOLD ?
+                transmittance : integrationWeight;
+            emission += share * sampleEmission;
+            float sampleAlbedo;
+            vec3 scatterColor = NeuralTrailScatterColor(sampleColor, sampleAlbedo);
+            if (explosionsSpecialization > 0 && smokeFraction > 0.0)
+            {
+                float part = share * smokeFraction;
+                if (part > 0.0)
+                    smoke.depths = mix(smoke.depths, vec4(currentDistance),
+                        lessThan(vec4(smoke.amount), levels));
+                Gather(smoke, scatterColor, g_neuralTrailRadial / max(g_neuralTrailWeight, 1e-12),
+                    vec3(0.0), part, 0.5 * (transmittance + remainingTransmittance),
+                    density, dimensionalProfile, noiseProfile, NeuralTrailRadius(),
+                    currentStepSize, currentDistance, worldViewDir, lightDirection, up);
+            }
+            if (smokeFraction < 1.0)
+            {
+                float part = share * (1.0 - smokeFraction);
+                Gather(exhaust, scatterColor, g_neuralTrailRadial / max(g_neuralTrailWeight, 1e-12),
+                    g_neuralTrailAxis / max(length(g_neuralTrailAxis), 1e-12), part, 0.5 * (transmittance + remainingTransmittance),
+                    density, dimensionalProfile, noiseProfile, weightedSegmentRadius,
+                    currentStepSize, currentDistance, worldViewDir, lightDirection, up);
+            }
+
+            transmittance = remainingTransmittance;
+
+            averageDistance += integrationWeight * currentDistance;
+            previousAveragePosition += integrationWeight * previousSamplePosition;
+            averageDensity += density * integrationWeight;
+            totalWeight += integrationWeight;
+
+            if (transmittance <= SEGMENT_EARLY_EXIT_TRANSMITTANCE_THRESHOLD)
+            {
+                transmittance = 0.0;
+                break;
+            }
+        }
+    }
+
+    RecordVolumeCacheReach(voxelColumnCoords,
+        GetVoxelSlice(segmentParams, min(currentDistance, maxDistance) * viewDepthPerRayUnit));
+
+    if (totalWeight > 0.0)
+    {
+        float invTotalWeight = 1.0 / totalWeight;
+        averageDistance *= invTotalWeight;
+        previousAveragePosition *= invTotalWeight;
+        averageDensity *= invTotalWeight;
+    }
+
+    if (explosionsSpecialization > 0 && smoke.weight.w > 1.0e-8)
+    {
+        Gas layer = ResolveLayer(smoke, worldViewDir, lightDirection, up, true);
+        vec4 response = ScatterSmoke(layer, lightDirection, planetPosition, segmentBaseIndex,
+            mainSegmentSelectionNoise, noiseSampleCount, segmentSampleCount, volumeCacheSampleCount);
+        float sunlight = SunThroughClouds(layer.centre, planetPosition, lightDirection);
+        vec3 part = smoke.weight.rgb;
+        plumeInscatter += part * (sunlight * (response.w * sunPhaseFunction + response.x));
+        skyAmbientComponent += part * response.y;
+        g_neuralTrailGroundComponent += part * response.z;
+    }
+    if (exhaust.weight.w > 1.0e-8)
+    {
+        Gas layer = ResolveLayer(exhaust, worldViewDir, lightDirection, up, false);
+        vec4 response = ScatterExhaust(layer, lightDirection, planetPosition, segmentBaseIndex,
+            mainSegmentSelectionNoise, noiseSampleCount, segmentSampleCount, volumeCacheSampleCount);
+        float sunlight = SunThroughClouds(layer.centre, planetPosition, lightDirection);
+        vec3 part = exhaust.weight.rgb;
+        plumeInscatter += part * (sunlight * (response.w * sunPhaseFunction + response.x));
+        skyAmbientComponent += part * response.y;
+        g_neuralTrailGroundComponent += part * response.z;
+    }
+
+    return vec4(plumeInscatter, transmittance);
+}
+
+void main()
+{
+    ivec2 dim = GetLowResolutionDimensions();
+    uvec2 screenCoords = gl_GlobalInvocationID.xy;
+    if (screenCoords.x >= dim.x || screenCoords.y >= dim.y || segmentParams.segmentCount <= 0)
+        return;
+
+    int segmentBaseIndex = GetSegmentBufferBaseIndex();
+
+    vec2 lowResolutionUV = (vec2(screenCoords) + VOLUMETRIC_HALF_TEXEL_OFFSET) / vec2(dim);
+
+    vec2 upscalingPixelIndices = GetRayPlacementPixelIndices(rayPlacementIndexSampler, ivec2(screenCoords),
+        uboVolumetricTrailUpscaling.upscalingMultipliers);
+
+    vec2 uv;
+    uvec2 fullResolutionPixelCoords;
+    GetFullResolutionCoords(lowResolutionUV, upscalingPixelIndices,
+        uboVolumetricTrailUpscaling.upscalingMultipliers, uboVolumetricTrailUpscaling.paddedScreenResolution,
+        uboVolumetricTrailUpscaling.screenResolution, uboVolumetricTrailUpscaling.invScreenResolution,
+        fullResolutionPixelCoords, uv);
+
+    float depth = textureLod(samplerDepth, uv, 0.0).r;
+
+    vec3 worldViewDir = getWorldDirection(uv, global.camera.inverseProjection, global.camera.inverseView);
+    ivec2 voxelColumnCoords = GetVoxelColumnCoordinates(segmentParams, uv);
+
+    float terrainDistance = segmentParams.maxDistance;
+    if (depth > 0.0)
+    {
+        vec3 worldPos = getWorldPosition(uv, depth, global.camera.inverseViewProjection);
+        terrainDistance = min(length(worldPos), segmentParams.maxDistance);
+    }
+
+    float maxDistance = min(segmentParams.maxDistance, terrainDistance);
+    float rayDithering = GetTemporalNoise(fullResolutionPixelCoords,
+        uint(uboVolumetricTrailUpscaling.ditheringNoiseDimensionsAndCycleNumber.w),
+        uvec3(uboVolumetricTrailUpscaling.ditheringNoiseDimensionsAndCycleNumber.xyz), temporalNoiseSampler);
+    float mainSegmentSelectionNoise = GetTemporalNoise(fullResolutionPixelCoords,
+        uint(uboVolumetricTrailUpscaling.ditheringNoiseDimensionsAndCycleNumber.w + 29),
+        uvec3(uboVolumetricTrailUpscaling.ditheringNoiseDimensionsAndCycleNumber.xyz), temporalNoiseSampler);
+    vec3 planetPosition = atmosphereDataUbo.planetPositionAndPackedScreenStartCoords.xyz;
+    vec3 lightDirection = normalize(global.lighting.sunPosition.xyz - planetPosition);
+
+    float averageDistance; vec3 previousAveragePosition; vec3 skyAmbientComponent; vec3 emission;
+    float averageDensity; float stepCount; float noiseSampleCount; float segmentSampleCount;
+    vec3 volumeCacheSampleCount;
+
+    vec4 raymarchedPlumeColor = RaymarchPlume(worldViewDir, voxelColumnCoords, planetPosition, lightDirection,
+        maxDistance, rayDithering, mainSegmentSelectionNoise,
+        segmentBaseIndex, averageDistance, previousAveragePosition, skyAmbientComponent, emission, averageDensity,
+        stepCount, noiseSampleCount, segmentSampleCount, volumeCacheSampleCount);
+
+    if (debugModeSpecialization != SEGMENT_DEBUG_MODE_NONE)
+    {
+        vec3 debugValue = vec3(0.0);
+
+        if (debugModeSpecialization == SEGMENT_DEBUG_MODE_STEP_COUNT)
+            debugValue.x = stepCount;
+        else if (debugModeSpecialization == SEGMENT_DEBUG_MODE_NOISE_SAMPLE_COUNT)
+            debugValue.x = noiseSampleCount;
+        else if (debugModeSpecialization == SEGMENT_DEBUG_MODE_SEGMENT_SAMPLE_COUNT)
+            debugValue.x = segmentSampleCount;
+        else if (debugModeSpecialization == SEGMENT_DEBUG_MODE_VOLUME_CACHE_SAMPLE_COUNT)
+            debugValue = volumeCacheSampleCount;
+
+        debugValue /= MAX_SEGMENT_RAYMARCHING_ITERATIONS;
+
+        imageStore(screenColor, ivec2(screenCoords.xy), vec4(debugValue, 0.0));
+        imageStore(resultMotionVectors, ivec2(screenCoords.xy), vec4(VOLUMETRIC_HALF_MIN));
+        imageStore(resultDistance, ivec2(screenCoords.xy), vec4(StoreVolumetricDistanceInHalf(1.0f), vec3(0.0)));
+        imageStore(resultAverageDensity, ivec2(screenCoords.xy), vec4(0.0));
+        return;
+    }
+
+    vec3 plumeInscatter = raymarchedPlumeColor.rgb;
+    float transmittance = raymarchedPlumeColor.a;
+
+    if (transmittance >= 1.0)
+    {
+        imageStore(screenColor, ivec2(screenCoords.xy), vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(resultMotionVectors, ivec2(screenCoords.xy), vec4(VOLUMETRIC_HALF_MIN));
+        imageStore(resultDistance, ivec2(screenCoords.xy), vec4(0.0));
+        imageStore(resultAverageDensity, ivec2(screenCoords.xy), vec4(0.0));
+        return;
+    }
+
+    vec3 averagePosition = worldViewDir * averageDistance;
+
+    if (atmosphereDataUbo.atmosphereData.topRadius > atmosphereDataUbo.atmosphereData.bottomRadius)
+    {
+        vec3 atmosphereInscatter = vec3(0.0);
+        vec3 eyeToPlumeTransmittance = vec3(1.0);
+        vec3 sunToPlumeTransmittance = vec3(1.0);
+
+        GetAerialPerspectiveForObjectInAtmosphere(averagePosition, worldViewDir, planetPosition, global.lighting.sunPosition.xyz,
+            atmosphereDataUbo.atmosphereData.topRadius, atmosphereDataUbo.atmosphereData.bottomRadius,
+            atmosphereDataUbo.planetRadius, global.lighting.sunColor.rgb, aerialRangeLut,
+            aerialPerspectiveColorRGBTransmittanceRLut, aerialPerspectiveTransmittanceGBLut, transmittanceLut,
+            float(atmosphereDataUbo.atmosphereLutLayer),
+            atmosphereInscatter, eyeToPlumeTransmittance, sunToPlumeTransmittance);
+
+        vec3 skyAmbientInscatter = GetAmbient(averagePosition, planetPosition, lightDirection,
+            atmosphereDataUbo.atmosphereData.bottomRadius,
+            atmosphereDataUbo.atmosphereData.topRadius, ambientLut, float(atmosphereDataUbo.atmosphereLutLayer));
+
+        skyAmbientInscatter *= 2.0 * global.lighting.sunColor.rgb;
+
+        float ambientVolumeDensity = 0.0;
+        float ambientDistanceFromPlanetCenter = length(averagePosition - planetPosition);
+        if (HasCloudShadowVolume() && ambientDistanceFromPlanetCenter <= uboShadowVolume.topVolumeRadius &&
+            ambientDistanceFromPlanetCenter >= uboShadowVolume.bottomVolumeRadius)
+        {
+            ambientVolumeDensity = SampleShadowVolumeDensity(averagePosition, planetPosition, ambientVolume,
+                uboShadowVolume.bottomVolumeRadius, uboShadowVolume.topVolumeRadius, uboShadowVolume.volumeOrigin.xyz,
+                mat3(uboShadowVolume.worldToVolume));
+        }
+
+        skyAmbientInscatter *= GetAmbientVolumeSkyVisibility(ambientVolumeDensity);
+
+        vec3 sunIrradiance = sunToPlumeTransmittance * global.lighting.sunColor.rgb;
+        plumeInscatter *= sunIrradiance;
+        plumeInscatter += skyAmbientComponent * skyAmbientInscatter;
+
+        vec3 plumeZenithDirection = normalize(averagePosition - planetPosition);
+        float cloudDepthAboveGround = 0.0;
+        if (HasCloudShadowVolume())
+        {
+            cloudDepthAboveGround = SampleShadowVolumeDensity(
+                planetPosition + plumeZenithDirection * uboShadowVolume.bottomVolumeRadius, planetPosition, shadowVolume,
+                uboShadowVolume.bottomVolumeRadius, uboShadowVolume.topVolumeRadius, uboShadowVolume.volumeOrigin.xyz,
+                mat3(uboShadowVolume.worldToVolume));
+        }
+        plumeInscatter += g_neuralTrailGroundComponent * NeuralGroundRadiance(sunIrradiance, skyAmbientInscatter,
+            dot(plumeZenithDirection, lightDirection), cloudDepthAboveGround);
+        plumeInscatter = plumeInscatter * eyeToPlumeTransmittance + atmosphereInscatter * (1.0 - transmittance);
+        emission *= eyeToPlumeTransmittance;
+
+        float eclipseShadow = getCelestialShadow(averagePosition, global.lighting.sunPosition);
+        plumeInscatter *= eclipseShadow;
+    }
+    else
+    {
+        vec3 sunIrradiance = global.lighting.sunColor.rgb;
+        plumeInscatter *= sunIrradiance;
+        plumeInscatter += g_neuralTrailGroundComponent * NeuralGroundRadiance(sunIrradiance, vec3(0.0),
+            dot(normalize(averagePosition - planetPosition), lightDirection), 0.0);
+    }
+
+    plumeInscatter = NeuralCloudHighlightRolloff(plumeInscatter) + emission;
+
+    float trailDistance = averageDistance;
+    vec2 trailMotionVectors = GetMotionVectors(averagePosition, previousAveragePosition, global.camera.viewProjection,
+        uboVolumetricTrailUpscaling.fallbackTemporalReprojectionMatrix);
+
+    vec4 trailLayerColor = mix(vec4(plumeInscatter, transmittance), vec4(vec3(0.0), 1.0), isnan(vec4(plumeInscatter, transmittance)));
+    trailMotionVectors = mix(trailMotionVectors, vec2(VOLUMETRIC_HALF_MIN), isnan(trailMotionVectors));
+    trailDistance = mix(trailDistance, 0.0, isnan(trailDistance));
+    averageDensity = mix(averageDensity, 0.0, isnan(averageDensity));
+
+    imageStore(screenColor, ivec2(screenCoords.xy), trailLayerColor);
+    imageStore(resultMotionVectors, ivec2(screenCoords.xy), vec4(trailMotionVectors, vec2(0.0)));
+    // Negative distance marks a visible trail hit for cloud reconstruction.
+    imageStore(resultDistance, ivec2(screenCoords.xy), vec4(-StoreVolumetricDistanceInHalf(trailDistance)));
+    imageStore(resultAverageDensity, ivec2(screenCoords.xy), vec4(averageDensity));
+}

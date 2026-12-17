@@ -1,0 +1,616 @@
+#version 450
+
+#define UPSCALING_NEIGHBOURHOOD_GATHER
+#define SET_TEXTURE 1
+
+#define UPSCALING_BINDING_SET 3
+#include "VolumetricUpscalingCommon.glsl"
+#include "UpscalingData.glsl"
+#include "../../Common/Shared.glsl"
+#include "../../Common/Camera.glsl"
+#include "../CloudFunctions.glsl"
+#include "../../TransparenciesMsaa/TransparencyMsaaCompose.glsl"
+#include "../../Common/SunTransmittance.glsl"
+
+#if NEURAL_CLOUD_LINEAR_HISTORY
+#include "../NeuralCloudCommon.glsl"
+#endif
+
+#include "CloudHistory.glsl"
+#include "UpscalingFunctions.glsl"
+
+#define UI_COVERAGE_MASK_SET 4
+#include "../../UiCoverage/UiCoverageMask.glsl"
+
+const float STILL_SAMPLES = 63.0;
+const float MOVING_WEIGHT = 56.0;
+const float FAST_HISTORY = 24.0;
+
+layout (local_size_x = 8, local_size_y = 8) in;
+layout (constant_id = 10) const int msaaSpecialization = 0;
+
+layout (set = 2, binding = 0, Rgba16f) uniform image2D upscaledCloudColor;
+layout (set = 2, binding = 1, MAIN_COLOR_FORMAT) uniform image2D mainImageColor;
+layout (set = 2, binding = 2, MAIN_COLOR_FORMAT) uniform image2D resultColor;
+layout (set = 2, binding = 3, r11f_g11f_b10f) uniform image2D resultTransmittance;
+
+layout (set = 2, binding = 4, Rg16f) uniform image2D upscaledMotionVectors;
+layout (set = 2, binding = 5, R16f) uniform image2D upscaledDistance;
+layout (set = 2, binding = 6, R8) uniform image2D upscalingInfo;
+layout (set = 2, binding = 7, R16f) uniform image2D upscaledAverageDensity;
+layout (set = 2, binding = 8) uniform sampler2D samplerDepth;
+
+layout (set = 2, binding = 9) uniform sampler2D previousUpscaledCloudColor;
+layout (set = 2, binding = 10) uniform sampler2D lowResolutionCloudColor;
+layout (set = 2, binding = 11) uniform sampler2D lowResolutionCloudMotionVectors;
+layout (set = 2, binding = 12) uniform sampler2D lowResolutionCloudDistance;
+layout (set = 2, binding = 13) uniform sampler2D previousUpscaledMotionVectors;
+layout (set = 2, binding = 14) uniform sampler2D previousUpscaledDistance;
+layout (set = 2, binding = 15) uniform sampler2D previousUpscalingInfo;
+layout (set = 2, binding = 16) uniform sampler2D volumetricTrailMask;
+layout (set = 2, binding = 17) uniform sampler2D lowResolutionCloudAverageDensity;
+layout (set = 2, binding = 18) uniform sampler2D previousUpscaledAverageDensity;
+
+vec4 SplineWeights(float f)
+{
+    float g = 1.0 - f;
+    return vec4(g * g * g, 4.0 - 6.0 * f * f + 3.0 * f * f * f,
+        4.0 - 6.0 * g * g + 3.0 * g * g * g, f * f * f) / 6.0;
+}
+
+vec4 OpeningEstimate(vec2 uv, ivec2 size, float proximity)
+{
+    vec2 dim = vec2(textureSize(lowResolutionCloudColor, 0));
+    vec2 edge = vec2(size) - 0.5;
+    vec2 shift = vec2(CloudTileShift(uint(global.camera.frame)) & 1u);
+    vec2 cell = (uv * dim + shift) * 0.5 - 0.5;
+    vec2 origin = 2.0 * floor(cell) - 1.0 - shift;
+    vec2 offset = fract(cell);
+    vec4 wx = mix(SplineWeights(offset.x), vec4(1.0 - offset.x, 1.0, 1.0, offset.x) / 3.0, proximity);
+    vec4 wy = mix(SplineWeights(offset.y), vec4(1.0 - offset.y, 1.0, 1.0, offset.y) / 3.0, proximity);
+    vec4 light = vec4(0.0);
+    for (int y = 0; y < 4; ++y)
+    {
+        vec4 row = vec4(0.0);
+        for (int x = 0; x < 4; ++x)
+        {
+            vec2 tap = clamp(origin + vec2(x, y) * 2.0, vec2(0.5), edge) / dim;
+            row += textureLod(lowResolutionCloudColor, tap, 0.0) * wx[x];
+        }
+        light += row * wy[y];
+    }
+
+    vec2 base = floor(uv * dim - 0.5) + 0.5;
+    vec2 t = uv * dim - base;
+    vec4 a = SplineWeights(t.x);
+    vec4 b = SplineWeights(t.y);
+    vec2 weight = vec2(a.z + a.w, b.z + b.w);
+    vec2 lo = clamp(base - vec2(a.x, b.x) / (1.0 - weight), vec2(0.5), edge) / dim;
+    vec2 hi = clamp(base + 1.0 + vec2(a.w, b.w) / weight, vec2(0.5), edge) / dim;
+    vec4 first = mix(textureLod(lowResolutionCloudColor, lo, 0.0),
+        textureLod(lowResolutionCloudColor, vec2(hi.x, lo.y), 0.0), weight.x);
+    vec4 last = mix(textureLod(lowResolutionCloudColor, vec2(lo.x, hi.y), 0.0),
+        textureLod(lowResolutionCloudColor, hi, 0.0), weight.x);
+    vec4 local = mix(first, last, weight.y);
+    float opacity = 1.0 - light.a;
+    float change = abs(local.a - light.a);
+    float shape = mix(0.5, 1.0, smoothstep(0.08, 0.28, change));
+    float coverage = mix(light.a, local.a, shape);
+    vec3 color = light.rgb * (1.0 - coverage) / max(opacity, 0.01);
+    return mix(local, vec4(color, coverage), smoothstep(0.015, 0.08, opacity));
+}
+
+vec3 GroupWeights(float offset)
+{
+    float lower = 0.5 * (1.0 - offset) * (1.0 - offset);
+    float upper = 0.5 * offset * offset;
+    return vec3(lower, 1.0 - lower - upper, upper);
+}
+
+vec4 GroupEstimate(vec2 uv, ivec2 size, bool nearTrail, out float spread)
+{
+    vec2 dim = vec2(textureSize(lowResolutionCloudColor, 0));
+    vec2 edge = vec2(size) - 0.5;
+    vec2 shift = vec2(CloudTileShift(uint(global.camera.frame)) & 1u);
+    vec2 cell = (uv * dim + shift) * 0.5;
+    vec2 anchor = 2.0 * floor(cell) - 1.0 - shift;
+    vec3 x = GroupWeights(fract(cell.x));
+    vec3 y = GroupWeights(fract(cell.y));
+    vec4 light = vec4(0.0);
+    float moment = 0.0;
+    float support = 0.0;
+    for (int j = 0; j < 3; ++j)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            vec2 tap = clamp(anchor + 2.0 * vec2(i, j), vec2(0.5), edge) / dim;
+            if (nearTrail && (i != 1 || j != 1)
+                && any(lessThan(textureGather(lowResolutionCloudDistance, tap), vec4(0.0))))
+                continue;
+            vec4 group = textureLod(lowResolutionCloudColor, tap, 0.0);
+            float weight = x[i] * y[j];
+            light += group * weight;
+            moment += group.g * group.g * weight;
+            support += weight;
+        }
+    }
+    if (nearTrail)
+    {
+        light /= support;
+        moment /= support;
+    }
+    spread = sqrt(max(0.0, moment - light.g * light.g));
+    return light;
+}
+
+void ResolveParallax(vec2 uv, vec2 previous, float oldDepth, float newDepth, bool nearTrail,
+    inout vec4 history, inout vec4 current)
+{
+    const vec4 clear = vec4(0.0, 0.0, 0.0, 1.0);
+    if (history == clear && current == clear)
+        return;
+
+    vec4 eye = uboCloudUpscaling.fallbackTemporalReprojectionMatrix[3];
+    vec2 halfSize = 0.5 * uboCloudUpscaling.screenResolution;
+    float travel = length(halfSize * eye.xy - (previous - halfSize) * eye.w);
+    float motion = smoothstep(0.12, 1.0, travel / CLOUD_REFERENCE_DEPTH);
+    if (motion == 0.0)
+        return;
+
+    float shift = travel * abs(oldDepth - newDepth) / max(10000.0, oldDepth * newDepth);
+    float separation = smoothstep(0.03, 0.55, shift);
+    float spread;
+    vec4 measured = GroupEstimate(uv, GetLowResolutionDimensions(), nearTrail, spread);
+    vec2 opacity = clamp(1.0 - vec2(history.a, measured.a), 0.0, 1.0);
+    float overlap = smoothstep(0.0, 0.28, min(opacity.x, opacity.y));
+    vec2 light = vec2(history.g, measured.g) * mix(vec2(1.0), opacity.yx, overlap);
+    float error = max(0.0, abs(light.x - light.y) - 1.15 * spread * opacity.x * opacity.y);
+    float contrast = error / max(0.04, light.x + light.y);
+    float change = max(abs(measured.a - history.a), contrast);
+    float fresh = motion * max(0.36 * separation, smoothstep(0.10, 0.47, change));
+    history = mix(history, measured, fresh);
+    current = mix(current, measured, fresh);
+}
+
+bool ClearAir(ColorClamp bounds)
+{
+    return bounds.minColor.a == 1.0 && bounds.maxColor.rgb == vec3(0.0);
+}
+
+vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float count, bool standing,
+    vec4 history, NeighborhoodData rays, float proximity, bool opening, vec2 uv, ivec2 size, out vec2 layer)
+{
+    float cycle = scale.x * scale.y;
+    const vec4 clear = vec4(0.0, 0.0, 0.0, 1.0);
+    bool empty = ClearAir(rays.colorClamp);
+    if (empty && history == clear)
+    {
+        layer = vec2(sharedLayer[index].w, 0.0);
+        return clear;
+    }
+
+    float confidence = smoothstep(0.5 * cycle, 2.0 * cycle, count);
+    bool established = count >= cycle && rays.complete;
+    int source = established ? RESIDUAL_OFFSET : 0;
+    float detail = rays.detail;
+    float focus = mix(0.95 * detail, 0.52 + 0.48 * detail, confidence)
+        * smoothstep(cycle, 2.0 * cycle, count);
+
+    vec2 radius = 1.0 / (scale + 1.0);
+    vec2 offset = fract((vec2(pixel) + 0.5) / scale);
+    vec3 wx = 0.5 * vec3(1.0 - offset.x, 1.0, offset.x);
+    vec3 wy = 0.5 * vec3(1.0 - offset.y, 1.0, offset.y);
+    // All three kernels integrate to pi / 3 on the unit disk.
+    float area = 1.04719755 * (scale.x + 1.0) * (scale.y + 1.0) / cycle;
+    float share = mix(1.0, standing ? 0.64 : 0.91, confidence) * rays.noise;
+
+    vec3 kernel = (1.0 - share) * vec3(1.0 - focus, 2.0 * focus * (1.0 - detail), 3.0 * focus * detail);
+    wx *= area * share;
+    vec4 change = vec4(0.0);
+    vec4 weighted = vec4(0.0);
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            int j = index + y * stride + x;
+            vec2 delta = vec2(pixel - SitePixel(j)) * radius;
+            float d = dot(delta, delta);
+            float falloff = max(0.0, 1.0 - d);
+            float cone = max(0.0, 1.0 - sqrt(d));
+            float wide = falloff * falloff;
+            float edge = wide * wide;
+            float w = dot(kernel, vec3(wide, cone * cone, edge * edge)) + wx[x + 1] * wy[y + 1];
+            change += w * cloudSignal[source + j];
+            weighted += w * vec4(sharedLayer[j].xyz, 1.0);
+        }
+    }
+    float total = weighted.w;
+    layer = weighted.z > 1e-6 ? weighted.xy / weighted.z : vec2(sharedLayer[index].w, 0.0);
+    if (established)
+        return history + change / mix(total, area, confidence);
+    vec4 estimate = change / total;
+    if (count >= cycle || empty || !opening)
+        return estimate;
+    vec4 start = OpeningEstimate(uv, size, proximity);
+    float take = smoothstep(1.0, cycle, count) * (1.0 - mix(0.7, 0.9, proximity) * rays.noise);
+    return mix(start, estimate, take);
+}
+
+// When stationary, the two motion channels hold five extra bits per RGBA component.
+vec4 StoreStillMean(vec4 color, out vec2 extra)
+{
+    // Rounding before the split carries into the exponent across half-float boundaries.
+    uvec4 bits = floatBitsToUint(color) + 128u;
+    uvec4 tail = (bits >> 8u) & 31u;
+    bvec4 normal = greaterThanEqual(color, vec4(1.0 / 16384.0));
+    tail = mix(uvec4(0u), tail, normal);
+    extra = vec2(tail.xy | (tail.zw << 5u));
+    vec4 nearest = uintBitsToFloat((bits + 4096u) & 0xffffe000u);
+    return mix(color, nearest, normal);
+}
+
+vec4 ReadStillMean(vec4 base, vec2 extra)
+{
+    uvec2 pair = uvec2(extra);
+    ivec4 tail = (ivec4(pair & 31u, pair >> 5u) ^ 16) - 16;
+    return uintBitsToFloat(floatBitsToUint(base) + uvec4(tail * 256));
+}
+
+vec4 Curvature(vec4 center, vec2 pixel, float proximity)
+{
+    vec2 inv = uboCloudUpscaling.invScreenResolution;
+    vec2 uv = pixel * inv;
+    vec2 axis = (global.camera.frame & 1) == 0 ? vec2(inv.x, 0.0) : vec2(0.0, inv.y);
+    vec2 near = (1.5 + proximity) * axis;
+    vec2 far = 2.0 * near;
+    vec4 a = textureLod(previousUpscaledCloudColor, uv - near, 0.0)
+        + textureLod(previousUpscaledCloudColor, uv + near, 0.0);
+    vec4 b = textureLod(previousUpscaledCloudColor, uv - far, 0.0)
+        + textureLod(previousUpscaledCloudColor, uv + far, 0.0);
+    float t = proximity - 0.5;
+    float moment = 4.0 + 4.0 * t + abs(t);
+    float ratio = 4.0 - 2.0 * abs(t) / moment;
+    return (0.5 * a - center) * ratio - (0.5 * b - center);
+}
+
+void ClearCloudHistory(ivec2 pixel)
+{
+    imageStore(upscalingInfo, pixel, vec4(0.0));
+    imageStore(upscaledCloudColor, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+    imageStore(upscaledDistance, pixel, vec4(0.0));
+    imageStore(upscaledAverageDensity, pixel, vec4(0.0));
+    imageStore(upscaledMotionVectors, pixel, vec4(HALF_MIN));
+}
+
+void main()
+{
+    ivec2 dim = imageSize(mainImageColor);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (IsUiTileCovered(ivec2(gl_WorkGroupID.xy)))
+    {
+        if (all(lessThan(pixel, dim)))
+            ClearCloudHistory(pixel);
+        return;
+    }
+
+    vec2 resolution = uboCloudUpscaling.screenResolution;
+    vec2 scale = uboCloudUpscaling.upscalingMultipliers;
+    float cycle = scale.x * scale.y;
+    ivec2 lowResolution = GetLowResolutionDimensions();
+
+    bool linearHistory = UseLinearCloudHistory(uboCloudUpscaling.volumetricTrailsRendered);
+
+    bool cut = CloudCameraCut();
+    bool paused = !cut && SameCloudCamera();
+    ivec2 origin, blocks;
+    GetSharedNeighbourRegion(gl_WorkGroupID.xy * gl_WorkGroupSize.xy, gl_WorkGroupSize.xy, scale, origin, blocks);
+    LoadSharedNeighbour(gl_LocalInvocationIndex, origin, blocks, lowResolution, scale, dim, lowResolutionCloudColor,
+        lowResolutionCloudMotionVectors, lowResolutionCloudDistance, samplerDepth, rayPlacementIndexSampler,
+        previousUpscaledCloudColor, previousUpscalingInfo, previousUpscaledAverageDensity, lowResolutionCloudAverageDensity,
+        uboCloudUpscaling.invScreenResolution, linearHistory, cut, paused);
+    THREAD_SYNC_BARRIER;
+    GatherBlockNeighbourhood(gl_LocalInvocationIndex, blocks, paused);
+    THREAD_SYNC_BARRIER;
+
+    // Out-of-bounds threads still participate in both barriers.
+    if (any(greaterThanEqual(pixel, dim)))
+        return;
+
+    vec2 center = vec2(pixel) + HALF_TEXEL_OFFSET;
+    vec2 fullResolutionUV = center * uboCloudUpscaling.invScreenResolution;
+    vec3 worldViewDir = getWorldDirection(fullResolutionUV, global.camera.inverseProjection, global.camera.inverseView);
+    bool trails = uboCloudUpscaling.volumetricTrailsRendered > 0;
+    bool inColumn = trails && HasVolumetricTrailInColumn(volumetricTrailMask, fullResolutionUV);
+
+    vec3 planet = uboCloudUpscaling.planetPosition.xyz;
+    float outer = uboCloudUpscaling.topAtmosphereRadius;
+    float entry = length(planet) > outer ? RaySphereIntersection(planet, outer, vec3(0.0), worldViewDir).x : 0.0;
+    if (entry < 0.0 && !inColumn)
+    {
+        ClearCloudHistory(pixel);
+        return;
+    }
+
+    ivec2 block = ivec2(center / scale);
+    ivec2 local = block - origin;
+    int index = local.x + local.y * blocks.x;
+    ivec2 localPixel = pixel - origin * ivec2(scale);
+    ivec2 samplePixel = SitePixel(index);
+    vec2 invLowResolution = uboCloudUpscaling.invPaddedScreenResolution * scale;
+    vec2 blockUV = (vec2(block) + HALF_TEXEL_OFFSET) * invLowResolution;
+    float depth = texelFetch(samplerDepth, pixel, 0).r;
+    bool standing = paused || (!cut && FixedCloudView(worldViewDir));
+    uint info = standing ? uint(round(texelFetch(previousUpscalingInfo, pixel, 0).r * 255.0)) : 0u;
+    bool held = (info & STILL_MEAN) != 0u && (info & 63u) != 0u;
+    NeighborhoodData rays;
+    bool uniformDepth = GetBlockNeighborhoodData(depth, blockUV, local, fullResolutionUV, global.camera.inverseViewProjection, trails, blocks, rays);
+
+    if (!uniformDepth && held)
+    {
+        rays.depthDiscontinuity = true;
+        rays.nearestDepthLowResUV = blockUV;
+        rays.closestDistance = sharedLayer[index].w;
+        rays.colorMean = SampleColor(index);
+        rays.noise = 0.0;
+    }
+    if (!uniformDepth && !held)
+        rays = GetNeighborhoodData(depth, blockUV, localPixel, invLowResolution, block, origin, blocks);
+
+    bool hasVolumetricTrail = uniformDepth ? rays.trail : inColumn;
+
+    int site = index;
+    ivec2 source = block;
+    float observation = localPixel == samplePixel ? (standing ? 1.0 : 4.0) : 0.0;
+    vec4 current = SampleColor(index);
+    bool spread = !standing && !rays.depthDiscontinuity;
+    if (spread && !hasVolumetricTrail && !uniformDepth)
+    {
+        source = clamp(ivec2(rays.nearestDepthLowResUV / invLowResolution), ivec2(0), lowResolution - 1);
+        ivec2 neighbor = source - origin;
+        site = neighbor.x + neighbor.y * blocks.x;
+        ivec2 gap = abs(localPixel - SitePixel(site));
+        ivec2 support = max(ivec2(2) - gap, ivec2(0));
+        observation = float(support.x * support.y);
+        current = SampleColor(site);
+        if (observation > 0.0 && HasMotion(site))
+            rays.motionVectors = sharedNeighbourMotionVectors[site];
+    }
+    bool movingPlume = hasVolumetricTrail && !standing;
+    bool regular = uniformDepth && !movingPlume;
+    if (standing)
+        rays.motionVectors = vec2(0.0);
+    if (!standing && regular && any(lessThanEqual(rays.motionVectors, vec2(TRANSPARENT_PIXEL_MOTION_THRESHOLD))))
+    {
+        float reference = max(rays.closestDistance, CLOUD_REFERENCE_DEPTH);
+        rays.motionVectors = GetMotionVectors(worldViewDir * reference, global.camera.viewProjection,
+            uboCloudUpscaling.fallbackTemporalReprojectionMatrix);
+    }
+    vec2 motion = rays.motionVectors * resolution;
+
+    vec2 oldCenter = center - motion;
+    ivec2 oldPixel = ivec2(clamp(floor(oldCenter), vec2(0.0), vec2(dim - 1)));
+    if (!standing && !cut && IsOnScreen(oldCenter, resolution))
+        info = uint(round(texelFetch(previousUpscalingInfo, oldPixel, 0).r * 255.0));
+    float count = float(info & 63u);
+    bool wasStill = (info & STILL_MEAN) != 0u;
+    bool wasLinear = (info & LINEAR_LIGHT) != 0u;
+    if (count > 0.0 && !wasLinear && !hasVolumetricTrail && !(standing && wasStill)
+        && ContainsTrail(previousUpscaledAverageDensity, oldCenter * uboCloudUpscaling.invScreenResolution))
+        count = 0.0;
+    if (!standing && wasStill && !regular)
+        count = min(4.0 * count, MOVING_WEIGHT);
+    if (standing && !wasStill)
+    {
+        float extra = max(0.0, count - FAST_HISTORY);
+        count = regular && !hasVolumetricTrail
+            ? min(count, FAST_HISTORY) + round(extra / cycle) : 0.0;
+    }
+
+    if (regular && !standing && count > 0.0)
+    {
+        float shift = length(motion) / min(resolution.x, resolution.y);
+        float trust = smoothstep(1.0, cycle, count);
+        count *= 1.0 - (1.0 - trust) * smoothstep(0.015, 0.045, shift);
+    }
+
+    float footprint = 2.0 * abs(rays.closestDistance * global.camera.inverseProjection[1].y) / resolution.y;
+    float proximity = 1.0 - smoothstep(1.8, 4.7, footprint);
+    float accumulated = count + (standing ? max(0.0, count - FAST_HISTORY) * (cycle - 1.0) : 0.0);
+    float support = standing ? max(0.0, accumulated - 2.0 * cycle) / (4.0 * cycle) : 0.0;
+    float noise = hasVolumetricTrail ? 0.0 : rays.noise / (1.0 + support * (1.0 - rays.noise));
+    rays.noise = noise;
+    vec4 history = vec4(0.0, 0.0, 0.0, 1.0);
+    float distance = rays.closestDistance;
+    float density = 0.0;
+    float velocityChange = 0.0;
+    float previousDepth = 0.0;
+    bool disoccluded = false;
+    if (count > 0.0)
+    {
+        if (max(abs(motion.x), abs(motion.y)) < 0.0005)
+        {
+            history = texelFetch(previousUpscaledCloudColor, pixel, 0);
+            if (standing && wasStill && count >= FAST_HISTORY)
+                history = ReadStillMean(history, texelFetch(previousUpscaledMotionVectors, pixel, 0).rg);
+            distance = ReadVolumetricDistanceFromHalf(texelFetch(previousUpscaledDistance, pixel, 0).r);
+            density = texelFetch(previousUpscaledAverageDensity, pixel, 0).r;
+        }
+        else
+        {
+            vec2 oldUV = oldCenter * uboCloudUpscaling.invScreenResolution;
+            history = !regular ? textureLod(previousUpscaledCloudColor, oldUV, 0.0)
+                : SampleBicubicCatmullRom(previousUpscaledCloudColor, oldCenter, uboCloudUpscaling.invScreenResolution);
+            distance = ReadVolumetricDistanceFromHalf(textureLod(previousUpscaledDistance, oldUV, 0.0).r);
+            // Filtering across opposite signs would cancel the density.
+            density = hasVolumetricTrail ? texelFetch(previousUpscaledAverageDensity, oldPixel, 0).r
+                : textureLod(previousUpscaledAverageDensity, oldUV, 0.0).r;
+        }
+
+        if (regular && !hasVolumetricTrail && noise > 0.0)
+        {
+            float strength = mix(0.66, 2.0, proximity) / (1.0 + 0.15 * support);
+            float blend = min(0.09, strength / max(1.0, accumulated - cycle));
+            vec4 residual = Curvature(history, oldCenter, proximity);
+            vec4 limit = rays.colorStandardDeviation;
+            history += noise * blend * clamp(residual, -limit, limit);
+        }
+        distance = abs(distance);
+        density = abs(density);
+        previousDepth = distance;
+#if NEURAL_CLOUD_LINEAR_HISTORY
+        if (wasLinear != linearHistory)
+            history.rgb = linearHistory ? NeuralCloudHighlightUnroll(history.rgb) : NeuralCloudHighlightRolloff(history.rgb);
+#endif
+
+        if (!standing && (!regular || dot(motion, motion) > 0.25))
+        {
+            vec2 previousMotion = wasStill ? vec2(0.0) : texelFetch(previousUpscaledMotionVectors, oldPixel, 0).rg;
+            velocityChange = clamp(length(previousMotion - rays.motionVectors) * VELOCITY_DISOCCLUSION_POWER, 0.0, 1.0);
+
+            bool cloud = !rays.depthDiscontinuity && !hasVolumetricTrail;
+            float farthest = cloud ? rays.farthestDistance : rays.closestDistance;
+            disoccluded = !regular && rays.closestDistance > 0.0 &&
+                (distance < 0.9 * rays.closestDistance || distance > 1.1 * farthest);
+
+            bool distant = !disoccluded && rays.closestDistance > uboCloudUpscaling.reduceFlickeringDistance;
+            float correction = 1.0;
+            if (cloud && !disoccluded)
+            {
+                velocityChange = min(velocityChange, 0.5 / cycle);
+                correction = (1.0 - 0.75 * noise) / cycle;
+            }
+            history = RectifyPreviousFrameColor(history, rays, velocityChange, distant, correction);
+            distance = clamp(distance, rays.closestDistance, rays.farthestDistance);
+        }
+    }
+
+    if (spread && (disoccluded || velocityChange >= 1.0))
+        count = 0.0;
+
+    bool firstView = spread && !uniformDepth && count == 0.0;
+    vec2 sampleUV = blockUV + vec2(localPixel - samplePixel) * uboCloudUpscaling.invPaddedScreenResolution;
+    if (rays.depthDiscontinuity || (!uniformDepth && !hasVolumetricTrail))
+        sampleUV = rays.nearestDepthLowResUV;
+    vec2 size = vec2(textureSize(lowResolutionCloudColor, 0));
+    sampleUV = GetSharedLowResolutionUV(sampleUV, vec2(lowResolution), size);
+
+    vec2 layer = vec2(sharedLayer[site].w, 0.0);
+    if (uniformDepth)
+    {
+        vec2 uv = GetSharedLowResolutionUV(center * uboCloudUpscaling.invPaddedScreenResolution,
+            vec2(lowResolution), size);
+        bool nearTrail = trails && (hasVolumetricTrail ||
+            any(greaterThanEqual(textureGather(volumetricTrailMask, fullResolutionUV), vec4(0.5))));
+        if (nearTrail && !standing && !hasVolumetricTrail && ClearAir(rays.colorClamp))
+        {
+            history = vec4(0.0, 0.0, 0.0, 1.0);
+            count = 0.0;
+        }
+        current = ReconstructCloud(localPixel, index, blocks.x, scale, movingPlume ? 0.0 : count, standing, history,
+            rays, proximity, !nearTrail, uv, lowResolution, layer);
+        if (regular && !standing && count >= cycle)
+            ResolveParallax(uv, oldCenter, previousDepth, layer.x, nearTrail, history, current);
+        observation = 1.0;
+    }
+    if (movingPlume && !rays.depthDiscontinuity && !firstView)
+    {
+        if (!uniformDepth)
+            current = textureLod(lowResolutionCloudColor, sampleUV, 0.0);
+        observation = 4.0;
+        float contrast = abs(history.g - current.g) / max(0.05, history.g + current.g);
+        float change = max(contrast, abs(history.a - current.a));
+        count = min(count, 12.0) * (1.0 - smoothstep(0.08, 0.40, change));
+    }
+    vec4 color = history;
+    if (observation > 0.0 && !firstView)
+    {
+        count = disoccluded ? 0.0 : count * (1.0 - velocityChange);
+        float limit = standing ? STILL_SAMPLES : MOVING_WEIGHT;
+        bool slow = standing && regular && count >= FAST_HISTORY;
+        bool begin = uboCloudUpscaling.upscalingPixelIndices == vec2(0.0);
+        if (!slow || begin)
+            count = min(count + observation, limit);
+        float weight = observation / count;
+        if (regular)
+        {
+            float age = smoothstep(0.5 * cycle, 2.0 * cycle, count) * (1.0 - noise);
+            float span = standing ? max(0.0, count - FAST_HISTORY) * (cycle - 1.0) : 0.0;
+            float credit = mix(0.35, 4.0, proximity) * noise * smoothstep(0.6 * cycle, cycle, count);
+            weight = 1.0 / max(1.0, count + span + (credit - age) * cycle);
+        }
+        color = mix(history, current, weight);
+
+        float newDensity = uniformDepth ? layer.y
+            : texelFetch(lowResolutionCloudAverageDensity, source, 0).r;
+        if (standing)
+        {
+            float opacity = 1.0 - color.a;
+            float share = opacity > 0.0 ? weight * (1.0 - current.a) / opacity : 1.0;
+            distance = mix(distance, layer.x, clamp(share, 0.0, 1.0));
+            density = mix(density, newDensity, clamp(share, 0.0, 1.0));
+        }
+        else
+        {
+            float observed = spread && !hasVolumetricTrail ? layer.x : rays.closestDistance;
+            distance = mix(distance, observed, weight);
+            density = history.a < 1.0 ? mix(density, newDensity, weight) : newDensity;
+        }
+    }
+    else if (count == 0.0 || disoccluded || velocityChange > 0.0)
+    {
+        float fallbackDensity = textureLod(lowResolutionCloudAverageDensity, sampleUV, 0.0).r;
+        float replace = count == 0.0 || disoccluded ? 1.0 : velocityChange;
+        distance = mix(distance, rays.closestDistance, replace);
+        density = mix(density, fallbackDensity, replace);
+
+        if (count == 0.0 || disoccluded)
+        {
+            vec4 fallback = textureLod(lowResolutionCloudColor, sampleUV, 0.0);
+            color = count == 0.0 ? fallback : mix(history, fallback, 0.5 * velocityChange);
+            count = firstView ? 4.0 : count * (1.0 - velocityChange);
+        }
+    }
+
+    color = mix(color, vec4(0.0, 0.0, 0.0, 1.0), isnan(color));
+    color = clamp(color, vec4(0.0), vec4(vec3(65504.0), 1.0));
+    rays.motionVectors = mix(rays.motionVectors, vec2(HALF_MIN), isnan(rays.motionVectors));
+    distance = isnan(distance) ? 0.0 : distance;
+    density = isnan(density) ? 0.0 : density;
+
+    uint next = uint(round(count));
+    if (standing)
+        next |= STILL_MEAN;
+    if (linearHistory)
+        next |= LINEAR_LIGHT;
+    vec4 storedColor = color;
+    vec2 transport = rays.motionVectors;
+    if (standing && regular && count >= FAST_HISTORY)
+        storedColor = StoreStillMean(color, transport);
+    imageStore(upscaledCloudColor, pixel, storedColor);
+    uint tag = hasVolumetricTrail ? 0x80000000u : 0u;
+    float storedDensity = uintBitsToFloat(floatBitsToUint(density) | tag);
+    imageStore(upscaledAverageDensity, pixel, vec4(storedDensity));
+    imageStore(upscaledMotionVectors, pixel, vec4(transport, 0.0, 0.0));
+    float stored = StoreVolumetricDistanceInHalf(distance);
+    imageStore(upscaledDistance, pixel, vec4(linearHistory ? -stored : stored));
+    imageStore(upscalingInfo, pixel, vec4(float(next) / 255.0));
+
+    if (!trails && depth > 0.0 && entry > 0.0)
+    {
+        vec3 position = getWorldPosition(fullResolutionUV, depth, global.camera.inverseViewProjection);
+        if (length(position - planet) > outer && length(position) < entry)
+            color = vec4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    if (color == vec4(0.0, 0.0, 0.0, 1.0))
+        return;
+
+#if NEURAL_CLOUD_LINEAR_HISTORY
+    if (linearHistory)
+        color.rgb = NeuralCloudHighlightRolloff(color.rgb);
+#endif
+
+    CompositeTransparencies(color.rgb, color.a, pixel,
+        msaaSpecialization, mainImageColor, resultColor, resultTransmittance);
+    MultiplySunTransmittance(pixel, dim, color.a);
+}

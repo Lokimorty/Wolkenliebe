@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Assets>
+  <Shader Id="RaymarchCloudCompute" Modify="Remove" />
+  <Shader Id="RaymarchCloudCompute" Path="Content/Shaders/Clouds/RaymarchCloud.comp" />
+  <Shader Id="CloudShadowVolumeCompute" Modify="Remove" />
+  <Shader Id="CloudShadowVolumeCompute" Path="Content/Shaders/Clouds/ShadowVolume/ShadowVolume.comp" />
+  <Shader Id="UpscaleCloudCompute" Modify="Remove" />
+  <Shader Id="UpscaleCloudCompute" Path="Content/Shaders/Clouds/Upscaling/UpscaleCloud.comp" />
+  <Shader Id="GodraysCompute" Modify="Remove" />
+  <Shader Id="GodraysCompute" Path="Content/Shaders/Atmosphere/Godrays.comp" />
+  <Shader Id="ResampleShadowVolumesCompute" Modify="Remove" />
+  <Shader Id="ResampleShadowVolumesCompute" Path="Content/Shaders/Clouds/ShadowVolume/ResampleVolumes.comp" />
+  <Shader Id="RaymarchVolumetricTrailCompute" Modify="Remove" />
+  <Shader Id="RaymarchVolumetricTrailCompute" Path="Content/Shaders/VolumetricTrail/RaymarchVolumetricTrail.comp" />
+  <Shader Id="PlaceCloudRaysCompute" Modify="Remove" />
+  <Shader Id="PlaceCloudRaysCompute" Path="Content/Shaders/Clouds/Upscaling/PlaceRays.comp" />
+  <Shader Id="ExhaustOitCompute" Modify="Remove" />
+  <Shader Id="ExhaustOitCompute" Path="Content/Shaders/VolumetricExhaust/ExhaustOit.comp" />
+</Assets>

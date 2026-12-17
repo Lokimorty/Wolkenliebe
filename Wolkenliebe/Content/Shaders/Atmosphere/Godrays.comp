@@ -1,0 +1,255 @@
+#version 450
+
+#define SET_TEXTURE 1
+#define SET_CLOUD_DATA 3
+
+#include "../Common/Shared.glsl"
+#include "../Common/Camera.glsl"
+#include "../Common/Lighting.glsl"
+#include "../Common/CelestialShadows.glsl"
+#include "../Lighting/SunShadows.glsl"
+
+#ifdef GODRAYS_NO_CLOUD_SHADOWS
+#define ATMOSPHERE_DATA_SET 5
+#else
+#define ATMOSPHERE_DATA_SET 6
+#endif
+#include "AtmosphereDataUbo.glsl"
+#include "AtmosphereFunctions.glsl"
+#include "Godrays.glsl"
+#include "../Clouds/Upscaling/VolumetricUpscalingCommon.glsl"
+#include "../Clouds/CloudFunctions.glsl"
+
+#define VOLUMETRIC_TERRAIN_SHADOWS_RAYMARCHING_ITERATIONS 50
+
+#define HALF_TEXEL_OFFSET vec2(0.5f)
+
+#define TEMPORAL_ACCUMULATION_HISTORY_WEIGHT 0.9
+
+#define GODRAY_DISTANCE_STORAGE_SCALE_FACTOR 1000
+
+#define DISTANCE_DISOCCLUSION_TERRAIN_THRESHOLD 0.15
+
+#define DISTANCE_DISOCCLUSION_SKY_THRESHOLD 4.0
+
+#define VELOCITY_DISOCCLUSION_TERRAIN_POWER 200
+#define VELOCITY_DISOCCLUSION_SKY_POWER 20
+
+layout (local_size_x = 8, local_size_y = 8) in;
+
+layout (set = 2, binding = 0, Rgba16f) uniform image2D resultImageFlip;
+layout (set = 2, binding = 1, Rgba16f) uniform image2D resultImageFlop;
+layout (set = 2, binding = 2) uniform sampler2DArray transmittanceLut;
+layout (set = 2, binding = 3) uniform sampler2D readImageFlip;
+layout (set = 2, binding = 4) uniform sampler2D readImageFlop;
+layout (set = 2, binding = 5) uniform sampler2D samplerDepth;
+layout (set = 2, binding = 6) uniform sampler2D temporalNoiseSampler;
+layout (set = 3, binding = 0) uniform SunShadow { ShadowUBO shadowUbo; };
+
+layout(set = 4, binding = 0) uniform GodrayReprojectionData
+{
+    mat4 temporalReprojectionMatrix;
+} uboGodrayReprojectionData;
+
+#ifndef GODRAYS_NO_CLOUD_SHADOWS
+layout(set = 5, binding = 0) uniform sampler3D shadowVolume;
+layout(set = 5, binding = 1) uniform sampler3D ambientVolume;
+layout(set = 5, binding = 2) uniform ShadowVolume
+{
+    mat4 volumeToWorld;
+    mat4 worldToVolume;
+
+    vec4 volumeOrigin;
+
+    float bottomVolumeRadius;
+    float topVolumeRadius;
+    float padding0;
+} uboShadowVolume;
+#endif
+
+#include "NeuralGodrays.glsl"
+
+float InterleavedGradientNoise(vec2 pixel, int frame)
+{
+    pixel += (float(frame) * 5.588238f);
+    return fract(52.9829189f * fract(0.06711056f * float(pixel.x) + 0.00583715f * float(pixel.y)));
+}
+
+float GetPreviousFrameWeight(float weightedDistance, float previousWeightedDistance, float signedWeightedDistance,
+                             float previousSignedWeightedDistance, float depth, vec2 previousUV, vec2 uv)
+{
+    bool disocclusion = false;
+
+    float depthDifference = abs(weightedDistance - previousWeightedDistance);
+    bool lookingAtTerrain = sign(signedWeightedDistance) > 0.0;
+
+    float depthDisocclusionThreshold = lookingAtTerrain ? DISTANCE_DISOCCLUSION_TERRAIN_THRESHOLD
+                                                        : DISTANCE_DISOCCLUSION_SKY_THRESHOLD;
+
+    bool lookingAtDifferentComponents = sign(previousSignedWeightedDistance) != sign(signedWeightedDistance);
+
+    if (weightedDistance == 0.0 || previousWeightedDistance == 0.0 ||
+        depthDifference > max(min(weightedDistance, previousWeightedDistance), EPSILON) * depthDisocclusionThreshold ||
+        lookingAtDifferentComponents)
+    {
+        disocclusion = true;
+    }
+
+    float velocityMagnitude = length(previousUV - uv);
+    float velocityDisocclusionPower = depth > 0.0 ? VELOCITY_DISOCCLUSION_TERRAIN_POWER : VELOCITY_DISOCCLUSION_SKY_POWER;
+    float previousFrameWeight = mix(TEMPORAL_ACCUMULATION_HISTORY_WEIGHT, 0.0, saturate(velocityMagnitude * velocityDisocclusionPower));
+
+    if (disocclusion)
+        return 0.0;
+    return previousFrameWeight;
+}
+
+void ReadPreviousFrameInformation(vec2 previousUV, out vec3 previousShadowedInscatter,
+    out float previousWeightedDistance, out float previousSignedWeightedDistance)
+{
+    vec4 previousFrameInformation;
+
+    if (atmosphereDataUbo.volumetricShadowsUseFlip > 0)
+    {
+        previousFrameInformation = textureLod(readImageFlop, previousUV, 0);
+    }
+    else
+    {
+        previousFrameInformation = textureLod(readImageFlip, previousUV, 0);
+    }
+
+    previousShadowedInscatter = previousFrameInformation.rgb;
+    previousSignedWeightedDistance = previousFrameInformation.a * GODRAY_DISTANCE_STORAGE_SCALE_FACTOR;
+    previousWeightedDistance = abs(previousSignedWeightedDistance);
+}
+
+void StoreCurrentFrameInformation(vec3 shadowedInscatter, float signedWeightedDistance, uvec2 screenCoords)
+{
+    signedWeightedDistance /= GODRAY_DISTANCE_STORAGE_SCALE_FACTOR;
+
+    if (atmosphereDataUbo.volumetricShadowsUseFlip > 0)
+    {
+        imageStore(resultImageFlip, ivec2(screenCoords.xy), vec4(shadowedInscatter, signedWeightedDistance));
+    }
+    else
+    {
+        imageStore(resultImageFlop, ivec2(screenCoords.xy), vec4(shadowedInscatter, signedWeightedDistance));
+    }
+}
+
+float AtmosphereSpan(vec2 uv, out vec3 worldViewDir, out float depth, out float startDistance)
+{
+    depth = textureLod(samplerDepth, uv.xy, 0.0f).r;
+
+    vec3 worldPos = getWorldPosition(uv, depth, global.camera.inverseViewProjection);
+    worldViewDir = normalize(worldPos);
+
+    vec3 planetPosition = atmosphereDataUbo.planetPositionAndPackedScreenStartCoords.xyz;
+    AtmosphereData atmosphereData = atmosphereDataUbo.atmosphereData;
+    vec2 atmosphereIntersections = RaySphereIntersection(planetPosition, atmosphereData.topRadius, vec3(0.0), worldViewDir);
+
+    float terrainDistance = length(worldPos);
+
+    vec2 planetIntersections = RaySphereIntersection(planetPosition, atmosphereData.bottomRadius, vec3(0.0), worldViewDir);
+
+    if (planetIntersections.x >= 0.0)
+        terrainDistance = min(terrainDistance, planetIntersections.x);
+
+    if ((depth > 0.0 && terrainDistance < atmosphereIntersections.x) || atmosphereIntersections.y < 0.0)
+    {
+        return -1.0;
+    }
+
+    vec3 planetRelativeFragmentPosition = worldPos - planetPosition;
+    float distanceFromPlanetCenter = length(planetRelativeFragmentPosition);
+
+    if (depth > 0.0 && distanceFromPlanetCenter < atmosphereData.bottomRadius)
+    {
+        worldPos = (planetRelativeFragmentPosition / distanceFromPlanetCenter) * atmosphereData.bottomRadius + planetPosition;
+        terrainDistance = length(worldPos);
+    }
+
+    if (depth > 0.0 && planetIntersections.x >= 0.0
+        && distanceFromPlanetCenter < 2 * atmosphereData.bottomRadius
+        && terrainDistance > atmosphereDataUbo.distancePrecisionThreshold)
+    {
+        vec3 surfacePos = worldViewDir * planetIntersections.x;
+
+        float transitionToSurface = (terrainDistance - atmosphereDataUbo.distancePrecisionThreshold) / atmosphereDataUbo.distancePrecisionThreshold;
+        transitionToSurface = clamp(transitionToSurface, 0.0f, 1.0f);
+
+        worldPos = mix(worldPos, surfacePos, transitionToSurface);
+        terrainDistance = length(worldPos);
+    }
+
+    startDistance = max(atmosphereIntersections.x, 0.0f);
+    float inAtmosphereDistance = atmosphereIntersections.y - startDistance;
+
+    if (depth > 0.0 || planetIntersections.x >= 0.0)
+    {
+        inAtmosphereDistance = min(inAtmosphereDistance, terrainDistance - startDistance);
+    }
+
+    return inAtmosphereDistance;
+}
+
+void main()
+{
+    ivec2 dim = imageSize(resultImageFlip);
+    uvec2 screenCoords = gl_GlobalInvocationID.xy;
+    bool inside = all(lessThan(screenCoords, uvec2(dim)));
+    vec2 uv = (vec2(screenCoords) + HALF_TEXEL_OFFSET) / vec2(dim);
+    vec3 worldViewDir;
+    float depth, startDistance;
+    float span = -1.0;
+    if (inside)
+        span = AtmosphereSpan(uv, worldViewDir, depth, startDistance);
+
+    vec3 steps = vec3(0.0);
+    vec2 along = vec2(0.0);
+    if (span > 0.0)
+    {
+        uvec2 size = textureSize(temporalNoiseSampler, 0);
+        uvec3 noiseSize = uvec3(size.x, size.x, size.y / size.x);
+        float noise = GetTemporalNoise(screenCoords, uint(global.camera.frame),
+            noiseSize, temporalNoiseSampler);
+        steps = NeuralGodraysQuarter(worldViewDir, startDistance, startDistance + span, noise,
+            VOLUMETRIC_TERRAIN_SHADOWS_RAYMARCHING_ITERATIONS, NeuralGodraysFirst(screenCoords),
+            transmittanceLut, float(atmosphereDataUbo.atmosphereLutLayer), shadowUbo, along);
+    }
+
+    vec4 haze = ResolveShadowedAir(steps, span, along);
+    if (!inside)
+        return;
+    if (span <= 0.0)
+    {
+        StoreCurrentFrameInformation(vec3(0.0), 0.0, screenCoords);
+        return;
+    }
+
+    vec3 shadowedInscatter = haze.xyz;
+    vec3 weightedPosition = worldViewDir * haze.w;
+    vec4 previousClipPosition = uboGodrayReprojectionData.temporalReprojectionMatrix * vec4(weightedPosition, 1.0);
+    float weightedDistance = length(weightedPosition);
+    float signedWeightedDistance = depth > 0.0 ? weightedDistance : -weightedDistance;
+    float w = previousClipPosition.w;
+    bool valid = w > 0.0 && all(lessThanEqual(abs(previousClipPosition.xy), vec2(w)))
+        && previousClipPosition.z <= w;
+    if (!valid)
+    {
+        StoreCurrentFrameInformation(shadowedInscatter, signedWeightedDistance, screenCoords);
+        return;
+    }
+    previousClipPosition.xy /= w;
+
+    vec2 previousUV = 0.5 * previousClipPosition.xy + vec2(0.5);
+    vec3 previousShadowedInscatter; float previousWeightedDistance; float previousSignedWeightedDistance;
+    ReadPreviousFrameInformation(previousUV, previousShadowedInscatter, previousWeightedDistance, previousSignedWeightedDistance);
+
+    float previousFrameWeight = GetPreviousFrameWeight(weightedDistance, previousWeightedDistance, signedWeightedDistance,
+                                            previousSignedWeightedDistance, depth, previousUV, uv);
+
+    shadowedInscatter = mix(shadowedInscatter, previousShadowedInscatter, previousFrameWeight);
+
+    StoreCurrentFrameInformation(shadowedInscatter, signedWeightedDistance, screenCoords);
+}

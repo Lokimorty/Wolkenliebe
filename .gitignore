@@ -1,0 +1,9 @@
+.DS_Store
+*.zip
+.venv/
+__pycache__/
+Training/*/data/
+Training/*/weights/
+Training/*/trained/
+Training/Clouds/Weights.glsl
+Training/Gas/generated/

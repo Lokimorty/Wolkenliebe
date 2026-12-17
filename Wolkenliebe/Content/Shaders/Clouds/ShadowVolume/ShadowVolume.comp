@@ -1,0 +1,337 @@
+#version 450
+
+#define SET_CLOUD_DATA 3
+
+#define SET_TEXTURE 1
+
+#include "../../Common/Camera.glsl"
+#define NEURAL_CLOUD_NOISE_CLAMPS
+#include "../CloudFunctions.glsl"
+#include "VolumePushConstants.glsl"
+
+#define GROUP_DIMENSION 8
+layout (local_size_x = GROUP_DIMENSION, local_size_y = 1, local_size_z = GROUP_DIMENSION) in;
+
+layout (constant_id = 10) const int ambientSpecialization = 0;
+
+#define SHADOW_VOLUME_DIRECT_SAMPLE_COUNT  40
+#define SHADOW_VOLUME_AMBIENT_SAMPLE_COUNT 7
+#define SHADOW_VOLUME_AMBIENT_DENSITY_SCALE 0.1
+
+#define SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_H 3
+#define SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_V 4
+
+layout (set = 2, binding = 0, R16f) uniform image3D resultVolume;
+layout (set = 2, binding = 1, R16f) uniform image3D densityVolume;
+layout (set = 2, binding = 2) uniform sampler3D noiseTexture;
+
+float SingleProfileDensity(vec3 position, vec3 planet)
+{
+    vec3 point = (uboCloudLayerDynamicData.worldToCloud * vec4(position, 1.0)).xyz;
+    float weather = textureLod(samplerCube(globalTextureCubes[uboCloudLayer.cloudColorTextureId],
+        samplers[uboCloudLayer.linearRepeatSamplerId]), normalize(point), 0.0).r;
+    if (weather < 0.01)
+        return 0.0;
+
+    float inner = uboCloudLayer.bottomRadius;
+    float height = GetHeightFraction(position, planet, inner, uboCloudLayer.topRadius);
+    vec2 profile = GetVerticalProfile(height, 0.0);
+
+    // Margin of 0.005 below the 0.01 density cutoff.
+    const float e = DETAIL_MAP_EROSION_MAX_DEPTH;
+    if (weather < (1.005 - profile.r) * (1.0 - e))
+        return 0.0;
+
+    vec2 uv = GetTilingGridUV(point, inner, uboCloudLayerDynamicData.detailMapFrame,
+        uboCloudLayer.invDetailTextureScale);
+    vec2 tile = textureLod(sampler2D(globalTextures[uboCloudLayer.detailMapTextureId],
+        samplers[uboCloudLayer.linearRepeatSamplerId]), uv, 0.0).rb;
+    float detail = mix(tile.x, tile.y, weather);
+    float unused;
+    float coverage = min(detail, ApplyErosion(detail, weather, e, e, unused));
+    float shape = coverage + profile.r - 1.0;
+    if (shape < 0.01)
+        return 0.0;
+
+    vec4 layer = uboCloudLayer.cloudTypesData[0];
+    float frequency = uboCloudLayer.minInvNoiseScale;
+    vec3 uvw = point * frequency + uboCloudLayerDynamicData.cloudTypesNoiseOffset[0].xyz;
+    float noise = SampleVolumeTextureWithAntiTiling(noiseTexture, point, uvw, SHADOW_VOLUME_NOISE_MIP_LEVEL, frequency, inner);
+    return ApplyErosion(noise, shape, CLOUD_EROSION_MAX_DEPTH, layer.z, unused) * layer.x * profile.g;
+}
+
+float GetLayerDensity(vec3 position, vec3 planet, bool guard)
+{
+    vec2 weather;
+    return GetCloudDensity(position, planet, uboCloudLayer.bottomRadius, uboCloudLayer.topRadius,
+        noiseTexture, vec2(SHADOW_VOLUME_NOISE_MIP_LEVEL), guard, weather);
+}
+
+// Adjacent texels sample complementary points with equal first and second moments.
+vec2 Interval(int tap, int parity)
+{
+    if (ambientSpecialization > 0)
+    {
+        if (tap == 0)
+            return vec2(3.5, 1.0);
+        int offset = tap == 3 ? -3 : tap;
+        return vec2(3.5 + float(parity == 0 ? offset : -offset), 2.0);
+    }
+
+    if (tap < 8)
+        return vec2(float(tap) + 0.5, 1.0);
+    int pair = tap - 8;
+    int side = (bitCount(pair) + parity) & 1;
+    return vec2(float(8 + 2 * pair + side) + 0.5, 2.0);
+}
+
+float RaymarchDirection(vec3 origin, vec3 direction, vec3 planet, int count, float limit, int parity)
+{
+    vec2 segment, farSegment;
+    if (!FindCloudLayerIntersections(origin, direction, planet, uboCloudLayer.bottomRadius,
+        uboCloudLayer.topRadius, segment, farSegment) || segment.y <= 0.0)
+        return 0.0;
+
+    int taps = ambientSpecialization > 0 ? 4 : 24;
+    float width = min(segment.y, limit) / float(count);
+    vec3 start = origin + direction * segment.x;
+    vec3 stride = direction * width;
+    float depth = 0.0;
+    if (singleNoiseScaleSpecialization > 0 && volumetricFlowMapSpecialization == 0 && CirrusMaps())
+    {
+        for (int i = 0; i < taps; ++i)
+        {
+            vec2 sampleWeight = Interval(i, parity);
+            vec3 position = start + stride * sampleWeight.x;
+            depth += SingleProfileDensity(position, planet) * sampleWeight.y;
+        }
+        return depth * width;
+    }
+
+    float thickness = uboCloudLayer.topRadius - uboCloudLayer.bottomRadius;
+    bool guard = EarthProfileGuard(thickness);
+    float horizon = 0.0;
+    float sunset = 0.0;
+    if (ambientSpecialization == 0 && guard)
+    {
+        float elevation = dot(direction, normalize(origin - planet));
+        horizon = HorizonWeight(elevation);
+        // Rays starting below the layer still need the full shadow on the ground.
+        if (segment.x == 0.0)
+        {
+            sunset = SunsetWeight(elevation);
+            width = mix(width, min(width, CloudLightRange(thickness) / float(count)), sunset);
+            stride = direction * width;
+        }
+    }
+
+    // Indirect light still varies after the direct beam is opaque.
+    float opaque = mix(8.0, 40.0, sunset) / max(horizon, 1e-6);
+    float cutoff = opaque / width;
+    float mip = mix(SHADOW_VOLUME_NOISE_MIP_LEVEL, 1.0, sunset);
+    float previous = 0.0;
+    for (int i = 0; i < taps; ++i)
+    {
+        vec2 interval = Interval(i, parity);
+        float u = interval.x / float(count);
+        vec2 twilight = interval * vec2(u - 1.0, 2.0 * u - 1.0);
+
+        // Interleave quarter points in adjacent cells. Each tap covers its entire interval.
+        float edge = float(i + 1) / float(taps);
+        float next = float(count) * edge * sqrt(edge);
+        float offset = mix(previous, next, parity == 0 ? 0.25 : 0.75);
+        interval = mix(interval, vec2(offset, next - previous), sunset) + (horizon - sunset) * twilight;
+        previous = next;
+
+        vec3 position = start + stride * interval.x;
+        vec2 weather;
+        float density = GetCloudDensity(position, planet, uboCloudLayer.bottomRadius, uboCloudLayer.topRadius,
+            noiseTexture, vec2(mip), guard, weather);
+        // A distant bank can shadow the entire scattering region.
+        float distant = smoothstep(0.5 * thickness, thickness, width * interval.x);
+        depth += density * interval.y * (1.0 + 1.5 * sunset * distant);
+        if (depth >= cutoff)
+            return opaque;
+    }
+    return depth * width;
+}
+
+float RaymarchDirectLighting(vec3 worldPosition, vec3 planetPosition, int parity)
+{
+    vec3 lightDirection = normalize(global.lighting.sunPosition.xyz - planetPosition);
+    return RaymarchDirection(worldPosition, lightDirection, planetPosition, SHADOW_VOLUME_DIRECT_SAMPLE_COUNT, 1e30, parity);
+}
+
+float LocalAmbientDepth(vec3 point, vec3 planet, int parity)
+{
+    const vec4 shell[24] = vec4[](
+        vec4(49.7268487, 0.0000000, 12.8394171, 0.0625000000),
+        vec4(-25.0483505, 22.9463409, 38.5182514, 0.0625000000),
+        vec4(12.5514108, 176.9350861, 22.3477433, 0.0312500000),
+        vec4(-120.3194188, -113.9799415, 67.0432298, 0.0312500000),
+        vec4(139.5421088, 2.3331062, 111.7387163, 0.0312500000),
+        vec4(-64.7895429, 57.3902393, 156.4342028, 0.0312500000),
+        vec4(-369.9534635, 52.7529371, 31.2500000, 0.0208333333),
+        vec4(230.4288110, -280.6038142, 93.7500000, 0.0208333333),
+        vec4(18.4339336, 340.3984835, 156.2500000, 0.0208333333),
+        vec4(-217.5895737, -213.1389568, 218.7500000, 0.0208333333),
+        vec4(247.9005458, 8.2919777, 281.2500000, 0.0208333333),
+        vec4(-113.8318259, 97.4846291, 343.7500000, 0.0208333333),
+        vec4(-139.9018065, -648.5541324, 55.4823085, 0.0125000000),
+        vec4(525.8934792, 372.8333867, 166.4469256, 0.0125000000),
+        vec4(-600.5242444, 75.4104277, 277.4115427, 0.0125000000),
+        vec4(350.1298144, -412.1241759, 388.3761598, 0.0125000000),
+        vec4(16.4587709, 440.0694970, 499.3407768, 0.0125000000),
+        vec4(-186.9443533, -189.3472991, 610.3053939, 0.0125000000),
+        vec4(783.2347176, -953.7811187, 103.2057842, 0.0083333333),
+        vec4(64.8433492, 1197.3883724, 309.6173525, 0.0083333333),
+        vec4(-804.2735302, -787.8227724, 516.0289208, 0.0083333333),
+        vec4(1005.3632989, 33.6282037, 722.4404891, 0.0083333333),
+        vec4(-622.1915021, 532.8396282, 928.8520574, 0.0083333333),
+        vec4(59.7309667, -491.3401988, 1135.2636257, 0.0083333333));
+    float density = 0.0;
+
+    // Opposite samples cancel linear density gradients.
+    for (int i = parity; i < 24; i += 2)
+    {
+        vec3 offset = mat3(volumePushConsts.volumeToWorld) * shell[i].xyz;
+        float nearSide = GetLayerDensity(point + offset, planet, true);
+        float farSide = GetLayerDensity(point - offset, planet, true);
+        density += 2.0 * shell[i].w * (nearSide + farSide);
+    }
+    return SHADOW_VOLUME_AMBIENT_DENSITY_SCALE * 2400.0 * density;
+}
+
+float RaymarchAmbient(vec3 worldPosition, vec3 planetPosition, int parity)
+{
+    if (EarthProfileGuard(uboCloudLayer.topRadius - uboCloudLayer.bottomRadius))
+        return LocalAmbientDepth(worldPosition, planetPosition, parity);
+
+    float totalDensity = 0.0;
+    vec3 verticalDirection = normalize(worldPosition - planetPosition);
+
+    vec3 tangent, bitangent;
+
+    if (abs(verticalDirection.y) < 0.9999)
+    {
+        tangent = normalize(cross(vec3(0.0, 1.0, 0.0), verticalDirection));
+    }
+    else
+    {
+        tangent = normalize(cross(vec3(1.0, 0.0, 0.0), verticalDirection));
+    }
+    bitangent = cross(verticalDirection, tangent);
+
+    float maxAmbientRaymarchingDistance = 4.0 * (volumePushConsts.topShadowVolumeRadius - volumePushConsts.bottomShadowVolumeRadius);
+
+    totalDensity += SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_H * RaymarchDirection(worldPosition, verticalDirection,
+        planetPosition, SHADOW_VOLUME_AMBIENT_SAMPLE_COUNT, maxAmbientRaymarchingDistance, parity);
+
+    for (float i = 0 ; i < SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_H; i++)
+    {
+        for (float j = 1 ; j < SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_V; j++)
+        {
+            float u = i / SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_H;
+            float v = j / SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_V;
+
+            float azimuthAngle  = 2.0 * PI * u;
+            float cosPolarAngle = 1.0 - 2.0 * v;
+            float polarAngle    = acos(cosPolarAngle);
+
+            float sinPolarAngle   = sin(polarAngle);
+            float cosAzimuthAngle = cos(azimuthAngle);
+            float sinAzimuthAngle = sin(azimuthAngle);
+
+            vec3 localDirection = vec3(cosAzimuthAngle * sinPolarAngle, sinAzimuthAngle * sinPolarAngle, cosPolarAngle);
+
+            vec3 worldViewDir = localDirection.x * tangent + localDirection.y * bitangent + localDirection.z * verticalDirection;
+            totalDensity += RaymarchDirection(worldPosition, worldViewDir, planetPosition, SHADOW_VOLUME_AMBIENT_SAMPLE_COUNT, maxAmbientRaymarchingDistance, parity);
+        }
+    }
+
+    totalDensity *= SHADOW_VOLUME_AMBIENT_DENSITY_SCALE;
+
+    return totalDensity / (SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_H * SHADOW_VOLUME_AMBIENT_DIRECTION_COUNT_V);
+}
+
+void StoreLayerDensity(ivec3 volumeCoords, vec3 worldPosition, vec3 planetPosition)
+{
+    float layerDensity = 0.0;
+
+    float heightFraction = GetHeightFraction(worldPosition, planetPosition, uboCloudLayer.bottomRadius, uboCloudLayer.topRadius);
+
+    if (heightFraction >= 0.0 && heightFraction <= 1.0)
+    {
+        layerDensity = GetLayerDensity(worldPosition, planetPosition, false);
+    }
+
+    if (volumePushConsts.firstPass == 0.0)
+    {
+        layerDensity += imageLoad(densityVolume, volumeCoords).r * DENSITY_VOLUME_STORAGE_SCALE;
+    }
+
+    imageStore(densityVolume, volumeCoords, vec4(layerDensity / DENSITY_VOLUME_STORAGE_SCALE));
+}
+
+void UpdateCell(ivec3 volumeCoords, ivec3 dim)
+{
+    vec3 planetPosition = global.lighting.planetPosition.xyz;
+
+    vec3 worldPosition;
+    if (!GetShadowVolumeTexelPosition(volumeCoords, dim, mat3(volumePushConsts.volumeToWorld),
+        volumePushConsts.volumeOrigin.xyz, planetPosition, volumePushConsts.bottomShadowVolumeRadius,
+        volumePushConsts.topShadowVolumeRadius, worldPosition))
+    {
+        if (volumePushConsts.firstPass > 0.0)
+        {
+            imageStore(resultVolume, volumeCoords, vec4(0.0));
+
+            if (ambientSpecialization == 0)
+            {
+                imageStore(densityVolume, volumeCoords, vec4(0.0));
+            }
+        }
+        return;
+    }
+
+    int parity = (volumeCoords.x ^ volumeCoords.y ^ volumeCoords.z) & 1;
+    float currentDensity = 0.0;
+
+    if (ambientSpecialization > 0)
+    {
+        currentDensity = RaymarchAmbient(worldPosition, planetPosition, parity);
+    }
+    else
+    {
+        currentDensity = RaymarchDirectLighting(worldPosition, planetPosition, parity);
+        StoreLayerDensity(volumeCoords, worldPosition, planetPosition);
+    }
+
+    if (volumePushConsts.firstPass == 0.0)
+    {
+        currentDensity += imageLoad(resultVolume, volumeCoords).r * SHADOW_VOLUME_DENSITY_STORAGE_SCALE;
+    }
+
+    imageStore(resultVolume, volumeCoords, vec4(currentDensity / SHADOW_VOLUME_DENSITY_STORAGE_SCALE));
+}
+
+void main()
+{
+    ivec3 dim = imageSize(resultVolume);
+    ivec3 cell = ivec3(gl_GlobalInvocationID);
+    if (cell.x >= dim.x || cell.z >= dim.z)
+        return;
+
+    int rows = int(gl_NumWorkGroups.y);
+    vec3 shift = global.lighting.cloudShadowVolumeOrigin.xyz - volumePushConsts.volumeOrigin.xyz;
+    int radius = dim.y / 8;
+    bool refresh = rows < dim.y && dot(shift, shift) > 1.0
+        && abs(cell.x - dim.x / 2) <= radius;
+    int limit = refresh ? dim.y : min(rows, dim.y);
+    for (int i = cell.y; i < limit; i += rows)
+    {
+        cell.y = (i + volumePushConsts.sliceToUpdate) % dim.y;
+        if (i < rows || abs(cell.y - dim.y / 2) <= radius)
+            UpdateCell(cell, dim);
+    }
+}
