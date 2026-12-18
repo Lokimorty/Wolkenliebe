@@ -107,7 +107,7 @@ vec3 GroupWeights(float offset)
     return vec3(lower, 1.0 - lower - upper, upper);
 }
 
-vec4 GroupEstimate(vec2 uv, ivec2 size, bool nearTrail, out float spread)
+vec4 GroupEstimate(vec2 uv, ivec2 size, bool nearTrail, float reach, out float spread)
 {
     vec2 dim = vec2(textureSize(lowResolutionCloudColor, 0));
     vec2 edge = vec2(size) - 0.5;
@@ -124,9 +124,15 @@ vec4 GroupEstimate(vec2 uv, ivec2 size, bool nearTrail, out float spread)
         for (int i = 0; i < 3; ++i)
         {
             vec2 tap = clamp(anchor + 2.0 * vec2(i, j), vec2(0.5), edge) / dim;
-            if (nearTrail && (i != 1 || j != 1)
-                && any(lessThan(textureGather(lowResolutionCloudDistance, tap), vec4(0.0))))
-                continue;
+            if ((nearTrail || reach > 0.0) && (i != 1 || j != 1))
+            {
+                // Trail hits are stored negative. A ray stopped by a nearer surface falls short of the clouds here.
+                vec4 marched = textureGather(lowResolutionCloudDistance, tap);
+                if (nearTrail && any(lessThan(marched, vec4(0.0))))
+                    continue;
+                if (any(lessThan(abs(marched), vec4(StoreVolumetricDistanceInHalf(reach)))))
+                    continue;
+            }
             vec4 group = textureLod(lowResolutionCloudColor, tap, 0.0);
             float weight = x[i] * y[j];
             light += group * weight;
@@ -134,11 +140,8 @@ vec4 GroupEstimate(vec2 uv, ivec2 size, bool nearTrail, out float spread)
             support += weight;
         }
     }
-    if (nearTrail)
-    {
-        light /= support;
-        moment /= support;
-    }
+    light /= support;
+    moment /= support;
     spread = sqrt(max(0.0, moment - light.g * light.g));
     return light;
 }
@@ -160,7 +163,7 @@ void ResolveParallax(vec2 uv, vec2 previous, float oldDepth, float newDepth, boo
     float shift = travel * abs(oldDepth - newDepth) / max(10000.0, oldDepth * newDepth);
     float separation = smoothstep(0.03, 0.55, shift);
     float spread;
-    vec4 measured = GroupEstimate(uv, GetLowResolutionDimensions(), nearTrail, spread);
+    vec4 measured = GroupEstimate(uv, GetLowResolutionDimensions(), nearTrail, 0.0, spread);
     vec2 opacity = clamp(1.0 - vec2(history.a, measured.a), 0.0, 1.0);
     float overlap = smoothstep(0.0, 0.28, min(opacity.x, opacity.y));
     vec2 light = vec2(history.g, measured.g) * mix(vec2(1.0), opacity.yx, overlap);
@@ -178,7 +181,7 @@ bool ClearAir(ColorClamp bounds)
 }
 
 vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float count, bool standing,
-    vec4 history, NeighborhoodData rays, float proximity, bool opening, vec2 uv, ivec2 size, out vec2 layer)
+    vec4 history, NeighborhoodData rays, float proximity, bool plume, bool nearTrail, vec2 uv, ivec2 size, out vec2 layer)
 {
     float cycle = scale.x * scale.y;
     const vec4 clear = vec4(0.0, 0.0, 0.0, 1.0);
@@ -229,9 +232,13 @@ vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float coun
     if (established)
         return history + change / mix(total, area, confidence);
     vec4 estimate = change / total;
-    if (count >= cycle || empty || !opening)
+    if (count >= cycle || empty || plume)
         return estimate;
-    vec4 start = OpeningEstimate(uv, size, proximity);
+    // The opening filter reaches far enough to pull a plume in, so beside one the pixel opens on
+    // the groups clear of it and of any surface in front of these clouds.
+    float unused;
+    vec4 start = nearTrail ? GroupEstimate(uv, size, true, 0.25 * rays.closestDistance, unused)
+        : OpeningEstimate(uv, size, proximity);
     float take = smoothstep(1.0, cycle, count) * (1.0 - mix(0.7, 0.9, proximity) * rays.noise);
     return mix(start, estimate, take);
 }
@@ -271,6 +278,26 @@ vec4 Curvature(vec4 center, vec2 pixel, float proximity)
     float moment = 4.0 + 4.0 * t + abs(t);
     float ratio = 4.0 - 2.0 * abs(t) / moment;
     return (0.5 * a - center) * ratio - (0.5 * b - center);
+}
+
+// A texel beyond the outline of a nearer surface remembers the wrong side of it. Either its cloud
+// now lies behind the surface, or it is clear air from a ray the surface stopped. A clear ray
+// stores the middle of its march, so cloud it could have met is at most twice as far away, and
+// cloud four times as far was never within its reach.
+bool AcrossOutline(vec2 old, vec2 uv, float depth, float nearest)
+{
+    vec4 remembered = abs(textureGather(previousUpscaledDistance, old));
+    if (depth > 0.0)
+    {
+        float surface = length(getWorldPosition(uv, depth, global.camera.inverseViewProjection));
+        if (any(greaterThan(remembered, vec4(StoreVolumetricDistanceInHalf(1.5 * surface)))))
+            return true;
+    }
+    float least = StoreVolumetricDistanceInHalf(0.25 * nearest);
+    if (all(greaterThanEqual(remembered, vec4(least))))
+        return false;
+    vec4 clear = step(1.0, textureGather(previousUpscaledCloudColor, old, 3));
+    return any(lessThan(mix(vec4(least), remembered, clear), vec4(least)));
 }
 
 void ClearCloudHistory(ivec2 pixel)
@@ -397,6 +424,9 @@ void main()
     if (count > 0.0 && !wasLinear && !hasVolumetricTrail && !(standing && wasStill)
         && ContainsTrail(previousUpscaledAverageDensity, oldCenter * uboCloudUpscaling.invScreenResolution))
         count = 0.0;
+    if (count > 0.0 && !standing
+        && AcrossOutline(oldCenter * uboCloudUpscaling.invScreenResolution, fullResolutionUV, depth, rays.closestDistance))
+        count = 0.0;
     if (!standing && wasStill && !regular)
         count = min(4.0 * count, MOVING_WEIGHT);
     if (standing && !wasStill)
@@ -487,7 +517,7 @@ void main()
     if (spread && (disoccluded || velocityChange >= 1.0))
         count = 0.0;
 
-    bool firstView = spread && !uniformDepth && count == 0.0;
+    bool firstView = !standing && !uniformDepth && count == 0.0;
     vec2 sampleUV = blockUV + vec2(localPixel - samplePixel) * uboCloudUpscaling.invPaddedScreenResolution;
     if (rays.depthDiscontinuity || (!uniformDepth && !hasVolumetricTrail))
         sampleUV = rays.nearestDepthLowResUV;
@@ -507,7 +537,7 @@ void main()
             count = 0.0;
         }
         current = ReconstructCloud(localPixel, index, blocks.x, scale, movingPlume ? 0.0 : count, standing, history,
-            rays, proximity, !nearTrail, uv, lowResolution, layer);
+            rays, proximity, movingPlume, nearTrail, uv, lowResolution, layer);
         if (regular && !standing && count >= cycle)
             ResolveParallax(uv, oldCenter, previousDepth, layer.x, nearTrail, history, current);
         observation = 1.0;
@@ -565,8 +595,9 @@ void main()
 
         if (count == 0.0 || disoccluded)
         {
+            // One ray is too noisy to open on, the rays at this depth together are not.
             vec4 fallback = textureLod(lowResolutionCloudColor, sampleUV, 0.0);
-            color = count == 0.0 ? fallback : mix(history, fallback, 0.5 * velocityChange);
+            color = count == 0.0 ? rays.colorMean : mix(history, fallback, 0.5 * velocityChange);
             count = firstView ? 4.0 : count * (1.0 - velocityChange);
         }
     }
