@@ -1,5 +1,3 @@
-#define RESAMPLING_SHARPNESS 0.5f
-
 #define UPSCALING_NEIGHBORHOOD_SIZE 3
 
 #define UPSCALING_NEIGHBOURHOOD_DEPTH_THRESHOLD 0.1
@@ -24,30 +22,37 @@ uvec2 CloudTileShift(uint frame)
     return uvec2(frame & 3u, (frame >> 2u) & 3u);
 }
 
-// Five-tap filter adapted from Jorge Jimenez, Filmic SMAA, SIGGRAPH 2016.
-vec4 SampleBicubicCatmullRom(sampler2D tex, vec2 position, vec2 invTextureDimensions)
+// History crosses the pixels every frame it moves, and each crossing wears detail off it. This
+// six-point Lagrange curve wears off a third of what a four-point one does and never amplifies.
+// The two middle texels of each axis come from one bilinear fetch and the four outer ones lie on a
+// cross through it, after the five-tap filter of Jorge Jimenez, Filmic SMAA, SIGGRAPH 2016.
+vec4 SampleHistory(sampler2D tex, vec2 position, vec2 invTextureDimensions)
 {
-    vec2 centerPosition = floor(position - vec2(0.5)) + vec2(0.5);
-    vec2 f = position - centerPosition;
-    vec2 f2 = f * f;
-    vec2 f3 = f * f2;
-
-    vec2 w0 = -RESAMPLING_SHARPNESS * f3 + 2.0 * RESAMPLING_SHARPNESS * f2 - RESAMPLING_SHARPNESS * f;
-    vec2 w1 = (2.0 - RESAMPLING_SHARPNESS) * f3 + (RESAMPLING_SHARPNESS - 3.0) * f2 + 1.0;
-    vec2 w2 = (RESAMPLING_SHARPNESS - 2.0) * f3 + (3.0 - 2.0 * RESAMPLING_SHARPNESS) * f2 + RESAMPLING_SHARPNESS * f;
-    vec2 w3 = RESAMPLING_SHARPNESS * f3 - RESAMPLING_SHARPNESS * f2;
-    vec2 w12 = w1 + w2;
-    float central = w12.x + w12.y - 1.0;
-    vec2 t = vec2(w2.x / w12.x, (w2.y + (w12.x - 1.0) * f.y) / central);
-    vec2 middle = (centerPosition + t) * invTextureDimensions;
-    vec2 near = (centerPosition - 1.0) * invTextureDimensions;
-    vec2 far = (centerPosition + 2.0) * invTextureDimensions;
+    vec2 corner = floor(position - vec2(0.5)) + vec2(0.5);
+    vec2 f = position - corner;
+    vec2 a = f + 2.0;
+    vec2 b = f + 1.0;
+    vec2 c = f - 1.0;
+    vec2 d = f - 2.0;
+    vec2 e = f - 3.0;
+    const float steps[4] = float[4](-2.0, -1.0, 2.0, 3.0);
+    vec2 outer[4] = vec2[4](b * f * c * d * e / -120.0, a * f * c * d * e / 24.0,
+        a * b * f * c * e / -24.0, a * b * f * c * d / 120.0);
+    vec2 first = a * b * c * d * e / -12.0;
+    vec2 second = a * b * f * d * e / 12.0;
+    vec2 pair = first + second;
+    float central = pair.x + pair.y - 1.0;
+    vec2 t = vec2(second.x / pair.x, (second.y + (pair.x - 1.0) * f.y) / central);
+    vec2 middle = (corner + t) * invTextureDimensions;
     float y = position.y * invTextureDimensions.y;
-    return textureLod(tex, middle, 0.0) * central
-        + textureLod(tex, vec2(middle.x, near.y), 0.0) * w0.y
-        + textureLod(tex, vec2(middle.x, far.y), 0.0) * w3.y
-        + textureLod(tex, vec2(near.x, y), 0.0) * w0.x
-        + textureLod(tex, vec2(far.x, y), 0.0) * w3.x;
+    vec4 color = textureLod(tex, middle, 0.0) * central;
+    for (int i = 0; i < 4; ++i)
+    {
+        vec2 arm = (corner + steps[i]) * invTextureDimensions;
+        color += textureLod(tex, vec2(middle.x, arm.y), 0.0) * outer[i].y
+            + textureLod(tex, vec2(arm.x, y), 0.0) * outer[i].x;
+    }
+    return color;
 }
 
 struct ColorClamp

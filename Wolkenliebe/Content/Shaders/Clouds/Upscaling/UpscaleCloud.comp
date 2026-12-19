@@ -25,6 +25,9 @@
 const float STILL_SAMPLES = 63.0;
 const float MOVING_WEIGHT = 56.0;
 const float FAST_HISTORY = 24.0;
+const float FLOW_REACH = 0.06;
+const float FLOW_FLOOR = 8.0;
+const float MOVING_MEMORY = 32.0;
 
 layout (local_size_x = 8, local_size_y = 8) in;
 layout (constant_id = 10) const int msaaSpecialization = 0;
@@ -146,18 +149,27 @@ vec4 GroupEstimate(vec2 uv, ivec2 size, bool nearTrail, float reach, out float s
     return light;
 }
 
-void ResolveParallax(vec2 uv, vec2 previous, float oldDepth, float newDepth, bool nearTrail,
+// How far the camera's travel since the last frame shifts a point one metre away, in pixels.
+float CloudTravel(vec2 previous)
+{
+    vec4 eye = uboCloudUpscaling.fallbackTemporalReprojectionMatrix[3];
+    vec2 halfSize = 0.5 * uboCloudUpscaling.screenResolution;
+    return length(halfSize * eye.xy - (previous - halfSize) * eye.w);
+}
+
+void ResolveParallax(vec2 uv, vec2 previous, float oldDepth, float newDepth, bool nearTrail, float shortfall,
     inout vec4 history, inout vec4 current)
 {
     const vec4 clear = vec4(0.0, 0.0, 0.0, 1.0);
     if (history == clear && current == clear)
         return;
 
-    vec4 eye = uboCloudUpscaling.fallbackTemporalReprojectionMatrix[3];
-    vec2 halfSize = 0.5 * uboCloudUpscaling.screenResolution;
-    float travel = length(halfSize * eye.xy - (previous - halfSize) * eye.w);
-    float motion = smoothstep(0.12, 1.0, travel / CLOUD_REFERENCE_DEPTH);
-    if (motion == 0.0)
+    float travel = CloudTravel(previous);
+    // Travel shifts one part of a cloud against another by the inverse square of its range, so
+    // from orbit even orbital speed leaves the history in place.
+    float range = max(CLOUD_REFERENCE_DEPTH, min(oldDepth, newDepth));
+    float motion = smoothstep(0.12, 1.0, travel * CLOUD_REFERENCE_DEPTH / (range * range));
+    if (motion == 0.0 && shortfall == 0.0)
         return;
 
     float shift = travel * abs(oldDepth - newDepth) / max(10000.0, oldDepth * newDepth);
@@ -172,7 +184,8 @@ void ResolveParallax(vec2 uv, vec2 previous, float oldDepth, float newDepth, boo
     float change = max(abs(measured.a - history.a), contrast);
     float fresh = motion * max(0.36 * separation, smoothstep(0.10, 0.47, change));
     history = mix(history, measured, fresh);
-    current = mix(current, measured, fresh);
+    // Where history is cut short, the rays of the group stand in for the frames it lost.
+    current = mix(current, measured, max(fresh, shortfall));
 }
 
 bool ClearAir(ColorClamp bounds)
@@ -180,8 +193,9 @@ bool ClearAir(ColorClamp bounds)
     return bounds.minColor.a == 1.0 && bounds.maxColor.rgb == vec3(0.0);
 }
 
-vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float count, bool standing,
-    vec4 history, NeighborhoodData rays, float proximity, bool plume, bool nearTrail, vec2 uv, ivec2 size, out vec2 layer)
+vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float count, bool standing, float keen,
+    float own, vec4 history, NeighborhoodData rays, float proximity, bool plume, bool nearTrail, vec2 uv, ivec2 size,
+    out vec2 layer)
 {
     float cycle = scale.x * scale.y;
     const vec4 clear = vec4(0.0, 0.0, 0.0, 1.0);
@@ -195,7 +209,7 @@ vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float coun
     float confidence = smoothstep(0.5 * cycle, 2.0 * cycle, count);
     bool established = count >= cycle && rays.complete;
     int source = established ? RESIDUAL_OFFSET : 0;
-    float detail = rays.detail;
+    float detail = mix(rays.detail, 1.0, keen);
     float focus = mix(0.95 * detail, 0.52 + 0.48 * detail, confidence)
         * smoothstep(cycle, 2.0 * cycle, count);
 
@@ -205,7 +219,8 @@ vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float coun
     vec3 wy = 0.5 * vec3(1.0 - offset.y, 1.0, offset.y);
     // All three kernels integrate to pi / 3 on the unit disk.
     float area = 1.04719755 * (scale.x + 1.0) * (scale.y + 1.0) / cycle;
-    float share = mix(1.0, standing ? 0.64 : 0.91, confidence) * rays.noise;
+    float share = mix(1.0, standing ? 0.64 : 0.91, confidence) * rays.noise * (1.0 - keen);
+    float mine = established ? own : 0.0;
 
     vec3 kernel = (1.0 - share) * vec3(1.0 - focus, 2.0 * focus * (1.0 - detail), 3.0 * focus * detail);
     wx *= area * share;
@@ -223,7 +238,9 @@ vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float coun
             float wide = falloff * falloff;
             float edge = wide * wide;
             float w = dot(kernel, vec3(wide, cone * cone, edge * edge)) + wx[x + 1] * wy[y + 1];
-            change += w * cloudSignal[source + j];
+            // The ray on the pixel itself, weighed to integrate like the kernels.
+            float exact = pixel == SitePixel(j) ? area * cycle : 0.0;
+            change += mix(w, exact, mine) * cloudSignal[source + j];
             weighted += w * vec4(sharedLayer[j].xyz, 1.0);
         }
     }
@@ -281,18 +298,14 @@ vec4 Curvature(vec4 center, vec2 pixel, float proximity)
 }
 
 // A texel beyond the outline of a nearer surface remembers the wrong side of it. Either its cloud
-// now lies behind the surface, or it is clear air from a ray the surface stopped. A clear ray
-// stores the middle of its march, so cloud it could have met is at most twice as far away, and
-// cloud four times as far was never within its reach.
-bool AcrossOutline(vec2 old, vec2 uv, float depth, float nearest)
+// now lies behind the surface that stops this pixel's ray, or it is clear air from a ray the
+// surface stopped. A clear ray stores the middle of its march, so cloud it could have met is at
+// most twice as far away, and cloud four times as far was never within its reach.
+bool AcrossOutline(vec2 old, float obstacle, float nearest)
 {
     vec4 remembered = abs(textureGather(previousUpscaledDistance, old));
-    if (depth > 0.0)
-    {
-        float surface = length(getWorldPosition(uv, depth, global.camera.inverseViewProjection));
-        if (any(greaterThan(remembered, vec4(StoreVolumetricDistanceInHalf(1.5 * surface)))))
-            return true;
-    }
+    if (obstacle > 0.0 && any(greaterThan(remembered, vec4(StoreVolumetricDistanceInHalf(1.5 * obstacle)))))
+        return true;
     float least = StoreVolumetricDistanceInHalf(0.25 * nearest);
     if (all(greaterThanEqual(remembered, vec4(least))))
         return false;
@@ -424,8 +437,17 @@ void main()
     if (count > 0.0 && !wasLinear && !hasVolumetricTrail && !(standing && wasStill)
         && ContainsTrail(previousUpscaledAverageDensity, oldCenter * uboCloudUpscaling.invScreenResolution))
         count = 0.0;
+    // Above the atmosphere rays pass through a craft, so that clouds stay resolved beneath it,
+    // unless a trail is drawn, which ends at it. Zero where nothing stops this pixel's ray.
+    float obstacle = 0.0;
+    if (depth > 0.0)
+    {
+        vec3 surface = getWorldPosition(fullResolutionUV, depth, global.camera.inverseViewProjection);
+        bool pierced = !trails && length(surface) < entry && length(surface - planet) > outer;
+        obstacle = pierced ? 0.0 : length(surface);
+    }
     if (count > 0.0 && !standing
-        && AcrossOutline(oldCenter * uboCloudUpscaling.invScreenResolution, fullResolutionUV, depth, rays.closestDistance))
+        && AcrossOutline(oldCenter * uboCloudUpscaling.invScreenResolution, obstacle, rays.closestDistance))
         count = 0.0;
     if (!standing && wasStill && !regular)
         count = min(4.0 * count, MOVING_WEIGHT);
@@ -449,6 +471,18 @@ void main()
     float support = standing ? max(0.0, accumulated - 2.0 * cycle) / (4.0 * cycle) : 0.0;
     float noise = hasVolumetricTrail ? 0.0 : rays.noise / (1.0 + support * (1.0 - rays.noise));
     rays.noise = noise;
+    // Light gathered inside a cloud changes with the direction of view and with the camera's place
+    // in the cloud, so it travels neither with the cloud that history follows nor with the view.
+    // History falls behind it wherever the camera's travel slides the cloud across the view, and
+    // a vessel that parts the stream leaves a wake of fresh pixels beside stale ones. History
+    // lasts for a fixed share of the view, and for no fewer frames than the group of rays that
+    // stands in for it needs to settle. Past the reference depth the camera is outside the cloud,
+    // whose depth then slides against itself by the inverse square of its range.
+    float range = max(rays.closestDistance, 1.0);
+    float flow = CloudTravel(oldCenter) * min(range, CLOUD_REFERENCE_DEPTH) / (range * range)
+        / min(resolution.x, resolution.y);
+    float reach = max(FLOW_FLOOR, FLOW_REACH / max(flow, 1e-9));
+    float shortfall = noise * clamp((MOVING_WEIGHT - reach) / (MOVING_WEIGHT - FLOW_FLOOR), 0.0, 1.0);
     vec4 history = vec4(0.0, 0.0, 0.0, 1.0);
     float distance = rays.closestDistance;
     float density = 0.0;
@@ -469,7 +503,7 @@ void main()
         {
             vec2 oldUV = oldCenter * uboCloudUpscaling.invScreenResolution;
             history = !regular ? textureLod(previousUpscaledCloudColor, oldUV, 0.0)
-                : SampleBicubicCatmullRom(previousUpscaledCloudColor, oldCenter, uboCloudUpscaling.invScreenResolution);
+                : SampleHistory(previousUpscaledCloudColor, oldCenter, uboCloudUpscaling.invScreenResolution);
             distance = ReadVolumetricDistanceFromHalf(textureLod(previousUpscaledDistance, oldUV, 0.0).r);
             // Filtering across opposite signs would cancel the density.
             density = hasVolumetricTrail ? texelFetch(previousUpscaledAverageDensity, oldPixel, 0).r
@@ -536,10 +570,18 @@ void main()
             history = vec4(0.0, 0.0, 0.0, 1.0);
             count = 0.0;
         }
-        current = ReconstructCloud(localPixel, index, blocks.x, scale, movingPlume ? 0.0 : count, standing, history,
+        // Rays beside a pixel can only blur it, and the noise they smooth is as well averaged over
+        // the frames its history spans. The longer that span, the less a pixel listens to its
+        // neighbours. At rest it meets a ray of its own every cycle, and comes to keep the mean of
+        // those alone.
+        float seen = movingPlume ? 0.0 : count;
+        float memory = standing ? accumulated : min(seen, min(reach, MOVING_MEMORY));
+        float keen = clamp((memory - FLOW_FLOOR) / (MOVING_MEMORY - FLOW_FLOOR), 0.0, 1.0);
+        float own = support / (1.0 + support);
+        current = ReconstructCloud(localPixel, index, blocks.x, scale, seen, standing, keen, own, history,
             rays, proximity, movingPlume, nearTrail, uv, lowResolution, layer);
         if (regular && !standing && count >= cycle)
-            ResolveParallax(uv, oldCenter, previousDepth, layer.x, nearTrail, history, current);
+            ResolveParallax(uv, oldCenter, previousDepth, layer.x, nearTrail, shortfall, history, current);
         observation = 1.0;
     }
     if (movingPlume && !rays.depthDiscontinuity && !firstView)
@@ -566,7 +608,11 @@ void main()
             float age = smoothstep(0.5 * cycle, 2.0 * cycle, count) * (1.0 - noise);
             float span = standing ? max(0.0, count - FAST_HISTORY) * (cycle - 1.0) : 0.0;
             float credit = mix(0.35, 4.0, proximity) * noise * smoothstep(0.6 * cycle, cycle, count);
-            weight = 1.0 / max(1.0, count + span + (credit - age) * cycle);
+            float samples = count + span + (credit - age) * cycle;
+            // History loses fine detail at every frame it is carried, and the rays restore it a
+            // frame's weight at a time, so a longer memory holds less of it, while a shorter one
+            // averages fewer rays and flickers more. This many frames weighs the two.
+            weight = 1.0 / max(1.0, standing ? samples : min(samples, min(reach, MOVING_MEMORY)));
         }
         color = mix(history, current, weight);
 
@@ -626,12 +672,8 @@ void main()
     imageStore(upscaledDistance, pixel, vec4(linearHistory ? -stored : stored));
     imageStore(upscalingInfo, pixel, vec4(float(next) / 255.0));
 
-    if (!trails && depth > 0.0 && entry > 0.0)
-    {
-        vec3 position = getWorldPosition(fullResolutionUV, depth, global.camera.inverseViewProjection);
-        if (length(position - planet) > outer && length(position) < entry)
-            color = vec4(0.0, 0.0, 0.0, 1.0);
-    }
+    if (depth > 0.0 && obstacle == 0.0)
+        color = vec4(0.0, 0.0, 0.0, 1.0);
 
     if (color == vec4(0.0, 0.0, 0.0, 1.0))
         return;
