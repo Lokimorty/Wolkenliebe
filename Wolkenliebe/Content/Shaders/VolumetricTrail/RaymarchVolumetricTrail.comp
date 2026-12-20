@@ -348,6 +348,12 @@ Layer EmptyLayer()
     return Layer(vec4(0), vec4(0), vec4(0), vec4(0), vec2(0), 0.0, vec4(0), 0.0, 0.0);
 }
 
+void GatherGeometry(inout Layer layer, vec3 offset, vec3 axis, float weight, vec3 view, vec3 sun, vec3 up)
+{
+    layer.shape += vec4(dot(offset, sun), -dot(offset, view), dot(offset, up), length(offset)) * weight;
+    layer.direction += abs(vec2(dot(axis, sun), dot(axis, view))) * weight;
+}
+
 void Gather(inout Layer layer, vec3 scatter, vec3 offset, vec3 axis,
     float share, float depth, float density, float profile, float erosion,
     float radius, float spacing, float distance, vec3 view, vec3 sun, vec3 up)
@@ -358,10 +364,9 @@ void Gather(inout Layer layer, vec3 scatter, vec3 offset, vec3 axis,
     float w = share * dot(scatter, vec3(1.0 / 3.0));
     layer.amount += share;
     layer.weight += vec4(scatter * share, w);
-    layer.shape += vec4(dot(offset, sun), -dot(offset, view), dot(offset, up), length(offset)) * w;
+    GatherGeometry(layer, offset, axis, w, view, sun, up);
     layer.properties += vec4(density, profile, erosion, radius) * w;
     layer.moments += vec4(d, d*d, d*depth, depth) * w;
-    layer.direction += abs(vec2(dot(axis, sun), dot(axis, view))) * w;
     layer.spacing += spacing * w;
 }
 
@@ -443,6 +448,7 @@ vec4 RaymarchPlume(vec3 worldViewDir, ivec2 voxelColumnCoords, vec3 planetPositi
     vec4 levels = 0.25 * (vec4(0.0, 1.0, 2.0, 3.0) + fraction);
     Layer smoke = EmptyLayer();
     Layer exhaust = EmptyLayer();
+    vec2 cachedMoments = vec2(0.0);
     float cosViewSun = dot(worldViewDir, lightDirection);
     vec3 up = -planetPosition / max(length(planetPosition), 1e-6);
     float sunPhaseFunction = NeuralCloudPhase(cosViewSun);
@@ -564,6 +570,11 @@ vec4 RaymarchPlume(vec3 worldViewDir, ivec2 voxelColumnCoords, vec3 planetPositi
             if (smokeFraction < 1.0)
             {
                 float part = share * (1.0 - smokeFraction);
+                if (g_neuralTrailWeight == 0.0)
+                {
+                    float weight = part * dot(scatterColor, vec3(1.0 / 3.0));
+                    cachedMoments += weight * vec2(1.0, currentDistance);
+                }
                 Gather(exhaust, scatterColor, g_neuralTrailRadial / max(g_neuralTrailWeight, 1e-12),
                     g_neuralTrailAxis / max(length(g_neuralTrailAxis), 1e-12), part, 0.5 * (transmittance + remainingTransmittance),
                     density, dimensionalProfile, noiseProfile, weightedSegmentRadius,
@@ -609,6 +620,21 @@ vec4 RaymarchPlume(vec3 worldViewDir, ivec2 voxelColumnCoords, vec3 planetPositi
     }
     if (exhaust.weight.w > 1.0e-8)
     {
+        // The volume cache omits the radial offset and axis used by the lighting
+        // model. Recover them once at the scattering center of the cached samples.
+        if (cachedMoments.x > 1.0e-8)
+        {
+            float center = cachedMoments.y / cachedMoments.x;
+            int slice = GetVoxelSlice(segmentParams, center * viewDepthPerRayUnit);
+            int voxel = GetVoxelIndex(ivec3(voxelColumnCoords, slice), segmentParams.voxelGridDimensions.xyz);
+            NeuralTrailResetGeometry();
+            ExplosionProfileSample unused;
+            SampleDimensionalProfile(worldViewDir * center, segmentBaseIndex, voxel, voxelData[voxel],
+                mainSegmentSelectionNoise, false, unused, segmentSampleCount, volumeCacheSampleCount);
+            vec3 offset = g_neuralTrailRadial / max(g_neuralTrailWeight, 1e-12);
+            vec3 axis = g_neuralTrailAxis / max(length(g_neuralTrailAxis), 1e-12);
+            GatherGeometry(exhaust, offset, axis, cachedMoments.x, worldViewDir, lightDirection, up);
+        }
         Gas layer = ResolveLayer(exhaust, worldViewDir, lightDirection, up, false);
         vec4 response = ScatterExhaust(layer, lightDirection, planetPosition, segmentBaseIndex,
             mainSegmentSelectionNoise, noiseSampleCount, segmentSampleCount, volumeCacheSampleCount);

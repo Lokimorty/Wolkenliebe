@@ -162,8 +162,7 @@ float AccumulateSegmentInterior(vec3 position, Segment segment, SegmentMotion mo
 
     vec3 axisPoint = position - radialOffset;
     vec3 previousAxisPoint = mix(motion.previousStart.xyz, motion.previousEnd.xyz, segmentFraction);
-    vec3 previousAxisOffset = (previousAxisPoint - axisPoint) *
-        smoothstep(0.0, SEGMENT_MOTION_NEAR_FADE_DISTANCE, length(position));
+    vec3 previousAxisOffset = previousAxisPoint - axisPoint;
 
     vec2 endpointHeat = GetSegmentEndpointHeat(segment);
     float emissionIntensity = mix(endpointHeat.x, endpointHeat.y, segmentFraction) * segmentParams.trailEmissionIntensity;

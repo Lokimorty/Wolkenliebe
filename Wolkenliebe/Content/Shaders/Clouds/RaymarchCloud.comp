@@ -168,6 +168,7 @@ vec4 RaymarchCloud(vec3 startPosition, vec3 planetPosition, vec3 worldViewDir, v
     float stepSizeIncreaseFactor, float maxStepSize, float lightRaymarchingDistance,
     CloudJitter jitter, sampler3D noiseSampler,
     vec4 minMaxMipLevels, float previousLayerTransmittance, float previousLayerDistance,
+    float surfaceOffset, out float foregroundDepth,
     out vec3 averagePosition, out vec3 skyCloudComponent, out vec3 groundCloudComponent,
     out float extinctionOfPreviousLayer, out float visibleCloudOpacity, out float averageDensity)
 {
@@ -175,6 +176,7 @@ vec4 RaymarchCloud(vec3 startPosition, vec3 planetPosition, vec3 worldViewDir, v
     skyCloudComponent = vec3(0.0);
     groundCloudComponent = vec3(0.0);
     extinctionOfPreviousLayer = 1.0;
+    foregroundDepth = 0.0;
     averageDensity = 0.0;
     float totalWeight = 0.0;
     vec3 position = startPosition;
@@ -242,6 +244,9 @@ vec4 RaymarchCloud(vec3 startPosition, vec3 planetPosition, vec3 worldViewDir, v
             noiseSampler, mip, profileGuard, weather);
         if (cloudDensity > 0.0)
         {
+            // Split the step that crosses the surface without restarting the jitter pattern.
+            float foregroundLength = clamp(surfaceOffset - distanceTravelled + currentStepSize, 0.0, currentStepSize);
+            foregroundDepth += foregroundLength * cloudDensity;
             float transmitted = BeerAbsorption(cloudDensity * currentStepSize);
             bool behind = hasPreviousLayer && distanceFromCamera > previousLayerDistance;
             float visibility = behind ? previousLayerTransmittance : 1.0;
@@ -459,6 +464,15 @@ void main()
         previousLayerDistance = ReadVolumetricDistanceFromHalf(abs(stored));
     }
 
+    // Reproject the full cloud behind a passing vehicle. A ray that already hit
+    // exhaust must keep its real endpoint so the exhaust can cover the vehicle.
+    float surfaceDistance = 0.0;
+    if (!carriesTrail && depth > 0.0 && KeepCloudBackground(terrainDistance))
+    {
+        surfaceDistance = terrainDistance;
+        terrainDistance = 1e15;
+    }
+
     float startDistance, endDistance;
 
     if (cloudPassConsts.cloudFrontPass > 0)
@@ -531,14 +545,17 @@ void main()
     bool previousLight = any(greaterThan(previousLayerColor.rgb, vec3(0.0)));
     bool previousContributes = previousLayerColor.a < 1.0 || previousLight;
     float occluder = previousContributes ? previousLayerDistance : -1.0;
+    float foregroundDepth;
     vec4 cloudColor = RaymarchCloud(startPosition, planetPosition, worldViewDir, lightDirection, uboCloudLayer.bottomRadius,
                                     uboCloudLayer.topRadius, endDistance - startDistance, uboCloudLayer.raymarchingStepSize,
                                     uboCloudLayer.raymarchingStepSizeIncreaseFactor, uboCloudLayer.raymarchingMaxStepSize,
                                     uboCloudLayer.lightRaymarchingDistance, jitter, noiseTexture, minMaxMipLevels,
-                                    previousLayerColor.a, occluder, averageCloudPosition,
+                                    previousLayerColor.a, occluder, surfaceDistance - startDistance, foregroundDepth,
+                                    averageCloudPosition,
                                     cloudSkyLitComponent, cloudGroundLitComponent, extinctionOfPreviousLayer, visibleCloudOpacity,
                                     averageDensity);
 
+    float foreground = 1.0;
     if (cloudColor.a < 1.0)
     {
         if (matchGroundColorSpecialization > 0)
@@ -623,6 +640,8 @@ void main()
         extinctionOfPreviousLayer = mix(1.0, extinctionOfPreviousLayer, volumetricLayerFade);
         visibleCloudOpacity *= volumetricLayerFade;
         averageDensity *= volumetricLayerFade;
+        if (surfaceDistance > 0.0)
+            foreground = mix(1.0, BeerAbsorption(foregroundDepth), volumetricLayerFade);
     }
 
     float cloudDistance = length(averageCloudPosition);
@@ -636,6 +655,7 @@ void main()
         averageDensity = 0.0;
     }
 
+    bool mixedTrail = carriesTrail && visibleCloudOpacity > 0.01;
     if (cloudPassConsts.volumetricFirstPass < 1)
     {
         if (cloudColor.a == 1.0 && previousContributes)
@@ -649,6 +669,16 @@ void main()
         {
             previousLayerMotionVectors = imageLoad(resultMotionVectors, ivec2(screenCoords.xy)).rg;
             previousLayerAverageDensity = imageLoad(resultAverageDensity, ivec2(screenCoords.xy)).r;
+            bool tagged = floatBitsToInt(previousLayerAverageDensity) < 0;
+            if (surfaceDistance > 0.0 && tagged)
+            {
+                foreground *= -previousLayerAverageDensity;
+                // The hidden layer stores transmission in place of density.
+                // Equal densities let opacity and distance choose the motion.
+                previousLayerAverageDensity = averageDensity;
+            }
+            mixedTrail = mixedTrail || (carriesTrail && tagged);
+            previousLayerAverageDensity = abs(previousLayerAverageDensity);
             cloudColor.a *= previousLayerColor.a;
 
             float previousLayerOpacity = (1.0 - previousLayerColor.a) * extinctionOfPreviousLayer;
@@ -682,7 +712,15 @@ void main()
     imageStore(resultMotionVectors, ivec2(screenCoords.xy), vec4(motionVectors, vec2(0.0)));
     float depthSample = StoreVolumetricDistanceInHalf(cloudDistance);
     if (carriesTrail && extinctionOfPreviousLayer > 0.0)
+    {
         depthSample = -depthSample;
+        if (mixedTrail)
+            averageDensity = -averageDensity;
+    }
+    // Through a surface the compositor needs the visible fraction of the ray.
+    // Trail rays never pass through surfaces, so they can use the sign for overlap.
+    if (surfaceDistance > 0.0)
+        averageDensity = -foreground;
     imageStore(resultDistance, ivec2(screenCoords.xy), vec4(depthSample));
     imageStore(resultAverageDensity, ivec2(screenCoords.xy), vec4(averageDensity));
 }

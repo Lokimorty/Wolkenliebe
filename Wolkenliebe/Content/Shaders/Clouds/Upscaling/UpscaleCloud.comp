@@ -157,7 +157,15 @@ float CloudTravel(vec2 previous)
     return length(halfSize * eye.xy - (previous - halfSize) * eye.w);
 }
 
-void ResolveParallax(vec2 uv, vec2 previous, float oldDepth, float newDepth, bool nearTrail, float shortfall,
+// The trail mask covers coarse screen columns. Interpolate across their boundaries.
+float TrailProximity(vec2 uv)
+{
+    vec4 mask = textureGather(volumetricTrailMask, uv);
+    vec2 t = fract(uv * vec2(textureSize(volumetricTrailMask, 0)) - 0.5);
+    return mix(mix(mask.w, mask.z, t.x), mix(mask.x, mask.y, t.x), t.y);
+}
+
+void ResolveParallax(vec2 uv, vec2 previous, float oldDepth, float newDepth, float trailProximity, float shortfall,
     inout vec4 history, inout vec4 current)
 {
     const vec4 clear = vec4(0.0, 0.0, 0.0, 1.0);
@@ -169,23 +177,117 @@ void ResolveParallax(vec2 uv, vec2 previous, float oldDepth, float newDepth, boo
     // from orbit even orbital speed leaves the history in place.
     float range = max(CLOUD_REFERENCE_DEPTH, min(oldDepth, newDepth));
     float motion = smoothstep(0.12, 1.0, travel * CLOUD_REFERENCE_DEPTH / (range * range));
-    if (motion == 0.0 && shortfall == 0.0)
+    bool crossing = travel > 0.0 && newDepth < CLOUD_REFERENCE_DEPTH
+        && length(uboCloudUpscaling.planetPosition.xyz) <= uboCloudUpscaling.maxCloudRadius;
+    if (!crossing && motion == 0.0 && shortfall == 0.0 && trailProximity == 0.0)
         return;
 
     float shift = travel * abs(oldDepth - newDepth) / max(10000.0, oldDepth * newDepth);
     float separation = smoothstep(0.03, 0.55, shift);
     float spread;
-    vec4 measured = GroupEstimate(uv, GetLowResolutionDimensions(), nearTrail, 0.0, spread);
+    vec4 measured = GroupEstimate(uv, GetLowResolutionDimensions(), trailProximity > 0.0, 0.0, spread);
     vec2 opacity = clamp(1.0 - vec2(history.a, measured.a), 0.0, 1.0);
     float overlap = smoothstep(0.0, 0.28, min(opacity.x, opacity.y));
     vec2 light = vec2(history.g, measured.g) * mix(vec2(1.0), opacity.yx, overlap);
     float error = max(0.0, abs(light.x - light.y) - 1.15 * spread * opacity.x * opacity.y);
     float contrast = error / max(0.04, light.x + light.y);
-    float change = max(abs(measured.a - history.a), contrast);
+    float difference = abs(measured.a - history.a);
+    float change = max(difference, contrast);
     float fresh = motion * max(0.36 * separation, smoothstep(0.10, 0.47, change));
-    history = mix(history, measured, fresh);
+    // A small change in transmittance can reveal the old horizon through fog.
+    // Fade out the broad estimate before it blurs gaps between distant clouds.
+    if (crossing)
+    {
+        float relative = difference / max(0.05, measured.a + history.a);
+        float nearby = 1.0 - smoothstep(0.5 * CLOUD_REFERENCE_DEPTH, CLOUD_REFERENCE_DEPTH, newDepth);
+        fresh = max(fresh, 0.38 * nearby * smoothstep(0.05, 0.40, relative));
+    }
+    // Newly uncovered sky has no usable history. Bring the sky just outside the
+    // moving plume toward the same exposure, using only groups clear of smoke.
+    float renewal = trailProximity * mix(0.12, 0.60, min(1.0, 8.0 * difference));
+    history = mix(history, measured, max(fresh, renewal));
     // Where history is cut short, the rays of the group stand in for the frames it lost.
     current = mix(current, measured, max(fresh, shortfall));
+}
+
+// A bright jet moves independently of the cloud behind it. Weight the jet by
+// where its rays land, but average the unobstructed cloud rays together. Otherwise
+// a single noisy cloud sample can draw a dark square at the edge of the flame.
+vec4 ReconstructTrail(ivec2 pixel, int index, int stride, vec2 scale, vec2 uv, ivec2 size,
+    ColorClamp bounds, bool mixed, out vec2 layer)
+{
+    vec4 trail = vec4(0.0);
+    vec4 cloud = vec4(0.0);
+    float clearWeight = 0.0;
+    float clearCount = 0.0;
+    vec4 weighted = vec4(0.0);
+    vec2 radius = 1.0 / (scale + 1.0);
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            int j = index + y * stride + x;
+            vec2 delta = vec2(pixel - SitePixel(j)) * radius;
+            float falloff = max(0.0, 1.0 - dot(delta, delta));
+            float weight = falloff * falloff;
+            weighted += weight * vec4(sharedLayer[j].xyz, 1.0);
+            if ((sharedSite[j] & TRAIL_HIT) != 0u)
+            {
+                trail += weight * SampleColor(j);
+                continue;
+            }
+            cloud += SampleColor(j);
+            clearWeight += weight;
+            clearCount += 1.0;
+        }
+    }
+    layer = weighted.z > 1e-6 ? weighted.xy / weighted.z : vec2(sharedLayer[index].w, 0.0);
+    if (weighted.w <= 1e-6)
+        return SampleColor(index);
+    vec4 current = (trail + cloud * (clearWeight / max(1.0, clearCount))) / weighted.w;
+    if (!mixed || clearWeight >= weighted.w)
+        return current;
+
+    // Filter the cloud seen through smoke only where the plume covers this pixel.
+    // A wide filter alone would spread the glow into the next block.
+    float spread;
+    vec4 group = GroupEstimate(uv, size, false, 0.0, spread);
+    group = clamp(group, bounds.minColor, bounds.maxColor);
+    vec3 contrast = abs(group.rgb - current.rgb) / max(vec3(0.07), current.rgb + group.rgb);
+    float agreement = 1.0 / (1.0 + 20.0 * dot(contrast, contrast));
+    float coverage = smoothstep(0.0, 0.35, 1.0 - clearWeight / weighted.w);
+    float glow = smoothstep(0.65, 2.0, max(current.r, group.r));
+    return mix(current, group, 0.88 * coverage * agreement * (1.0 - glow));
+}
+
+// Use the resolved cloud's light per unit opacity up to the surface. A trail in
+// front of the surface was already clipped at the right depth by the marcher.
+vec4 ForegroundCloud(vec4 cloud, float depth, ivec2 pixel, int index, int stride, vec2 scale, bool trail)
+{
+    vec4 foreground = vec4(0.0);
+    float total = 0.0;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            int j = index + y * stride + x;
+            if (abs(sharedNeighbourSceneDepth[j] - depth) > UPSCALING_NEIGHBOURHOOD_DEPTH_THRESHOLD * depth)
+                continue;
+            vec2 delta = vec2(SitePixel(j) - pixel) / scale;
+            float weight = 1.0 / (0.3 + dot(delta, delta));
+            vec4 visible = SampleColor(j);
+            if ((sharedSite[j] & THROUGH_SURFACE) != 0u)
+            {
+                float transmittance = sharedForeground[j];
+                vec4 light = trail ? visible : cloud;
+                float fraction = (1.0 - transmittance) / max(1.0 - light.a, 0.0001);
+                visible = vec4(light.rgb * min(1.0, fraction), transmittance);
+            }
+            foreground += weight * visible;
+            total += weight;
+        }
+    }
+    return total > 0.0 ? foreground / total : vec4(0.0, 0.0, 0.0, 1.0);
 }
 
 bool ClearAir(ColorClamp bounds)
@@ -194,7 +296,7 @@ bool ClearAir(ColorClamp bounds)
 }
 
 vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float count, bool standing, float keen,
-    float own, vec4 history, NeighborhoodData rays, float proximity, bool plume, bool nearTrail, vec2 uv, ivec2 size,
+    float own, vec4 history, NeighborhoodData rays, float proximity, bool nearTrail, vec2 uv, ivec2 size,
     out vec2 layer)
 {
     float cycle = scale.x * scale.y;
@@ -249,7 +351,7 @@ vec4 ReconstructCloud(ivec2 pixel, int index, int stride, vec2 scale, float coun
     if (established)
         return history + change / mix(total, area, confidence);
     vec4 estimate = change / total;
-    if (count >= cycle || empty || plume)
+    if (count >= cycle || empty)
         return estimate;
     // The opening filter reaches far enough to pull a plume in, so beside one the pixel opens on
     // the groups clear of it and of any surface in front of these clouds.
@@ -374,6 +476,8 @@ void main()
     ivec2 block = ivec2(center / scale);
     ivec2 local = block - origin;
     int index = local.x + local.y * blocks.x;
+    int cell = local.x - 1 + (local.y - 1) * (blocks.x - 2);
+    uint flags = neuralBlockFlags[cell];
     ivec2 localPixel = pixel - origin * ivec2(scale);
     ivec2 samplePixel = SitePixel(index);
     vec2 invLowResolution = uboCloudUpscaling.invPaddedScreenResolution * scale;
@@ -383,7 +487,8 @@ void main()
     uint info = standing ? uint(round(texelFetch(previousUpscalingInfo, pixel, 0).r * 255.0)) : 0u;
     bool held = (info & STILL_MEAN) != 0u && (info & 63u) != 0u;
     NeighborhoodData rays;
-    bool uniformDepth = GetBlockNeighborhoodData(depth, blockUV, local, fullResolutionUV, global.camera.inverseViewProjection, trails, blocks, rays);
+    bool uniformDepth = GetBlockNeighborhoodData(depth, blockUV, cell, fullResolutionUV,
+        global.camera.inverseViewProjection, rays);
 
     if (!uniformDepth && held)
     {
@@ -391,12 +496,13 @@ void main()
         rays.nearestDepthLowResUV = blockUV;
         rays.closestDistance = sharedLayer[index].w;
         rays.colorMean = SampleColor(index);
+        rays.trail = inColumn;
         rays.noise = 0.0;
     }
     if (!uniformDepth && !held)
         rays = GetNeighborhoodData(depth, blockUV, localPixel, invLowResolution, block, origin, blocks);
 
-    bool hasVolumetricTrail = uniformDepth ? rays.trail : inColumn;
+    bool hasVolumetricTrail = rays.trail;
 
     int site = index;
     ivec2 source = block;
@@ -437,14 +543,20 @@ void main()
     if (count > 0.0 && !wasLinear && !hasVolumetricTrail && !(standing && wasStill)
         && ContainsTrail(previousUpscaledAverageDensity, oldCenter * uboCloudUpscaling.invScreenResolution))
         count = 0.0;
-    // Above the atmosphere rays pass through a craft, so that clouds stay resolved beneath it,
-    // unless a trail is drawn, which ends at it. Zero where nothing stops this pixel's ray.
+    // A ray can cross a nearby surface or pass through an orbiting craft before
+    // entering the atmosphere. Neither outline should reset background history.
+    bool through = false;
     float obstacle = 0.0;
     if (depth > 0.0)
     {
         vec3 surface = getWorldPosition(fullResolutionUV, depth, global.camera.inverseViewProjection);
-        bool pierced = !trails && length(surface) < entry && length(surface - planet) > outer;
-        obstacle = pierced ? 0.0 : length(surface);
+        float range = length(surface);
+        // A thin edge can miss all nine rays this frame. Keep its full-resolution
+        // coverage independent of the moving sample pattern.
+        bool clipped = (flags & TRAIL_HIT) != 0u && (flags & THROUGH_SURFACE) == 0u;
+        through = !clipped && KeepCloudBackground(range);
+        bool orbit = !trails && range < entry && length(surface - planet) > outer;
+        obstacle = through || orbit ? 0.0 : range;
     }
     if (count > 0.0 && !standing
         && AcrossOutline(oldCenter * uboCloudUpscaling.invScreenResolution, obstacle, rays.closestDistance))
@@ -489,6 +601,7 @@ void main()
     float velocityChange = 0.0;
     float previousDepth = 0.0;
     bool disoccluded = false;
+    bool nearby = entry == 0.0 && rays.closestDistance < CLOUD_REFERENCE_DEPTH;
     if (count > 0.0)
     {
         if (max(abs(motion.x), abs(motion.y)) < 0.0005)
@@ -508,6 +621,21 @@ void main()
             // Filtering across opposite signs would cancel the density.
             density = hasVolumetricTrail ? texelFetch(previousUpscaledAverageDensity, oldPixel, 0).r
                 : textureLod(previousUpscaledAverageDensity, oldUV, 0.0).r;
+        }
+
+        // Mist can reproject onto opaque sky at cloud entry. Restart nearby
+        // pixels on a mismatch. Distant edges keep the samples that define
+        // their shape, bounded by the rays we can see now.
+        if (!standing && !hasVolumetricTrail && entry == 0.0)
+        {
+            float nearest = clamp(history.a, rays.colorClamp.minColor.a, rays.colorClamp.maxColor.a);
+            float opacity = 1.0 - rays.colorClamp.minColor.a;
+            if (abs(history.a - nearest) > 0.001 + 0.12 * opacity)
+            {
+                if (nearby)
+                    count = 0.0;
+                history = clamp(history, rays.colorClamp.minColor, rays.colorClamp.maxColor);
+            }
         }
 
         if (regular && !hasVolumetricTrail && noise > 0.0)
@@ -563,25 +691,31 @@ void main()
     {
         vec2 uv = GetSharedLowResolutionUV(center * uboCloudUpscaling.invPaddedScreenResolution,
             vec2(lowResolution), size);
-        bool nearTrail = trails && (hasVolumetricTrail ||
-            any(greaterThanEqual(textureGather(volumetricTrailMask, fullResolutionUV), vec4(0.5))));
-        if (nearTrail && !standing && !hasVolumetricTrail && ClearAir(rays.colorClamp))
+        if (movingPlume)
         {
-            history = vec4(0.0, 0.0, 0.0, 1.0);
-            count = 0.0;
+            bool mixed = !through && (flags & CLOUD_AND_TRAIL) != 0u;
+            current = ReconstructTrail(localPixel, index, blocks.x, scale, uv, lowResolution,
+                rays.colorClamp, mixed, layer);
         }
-        // Rays beside a pixel can only blur it, and the noise they smooth is as well averaged over
-        // the frames its history spans. The longer that span, the less a pixel listens to its
-        // neighbours. At rest it meets a ray of its own every cycle, and comes to keep the mean of
-        // those alone.
-        float seen = movingPlume ? 0.0 : count;
-        float memory = standing ? accumulated : min(seen, min(reach, MOVING_MEMORY));
-        float keen = clamp((memory - FLOW_FLOOR) / (MOVING_MEMORY - FLOW_FLOOR), 0.0, 1.0);
-        float own = support / (1.0 + support);
-        current = ReconstructCloud(localPixel, index, blocks.x, scale, seen, standing, keen, own, history,
-            rays, proximity, movingPlume, nearTrail, uv, lowResolution, layer);
-        if (regular && !standing && count >= cycle)
-            ResolveParallax(uv, oldCenter, previousDepth, layer.x, nearTrail, shortfall, history, current);
+        if (regular)
+        {
+            float trailProximity = trails ? TrailProximity(fullResolutionUV) : 0.0;
+            bool nearTrail = hasVolumetricTrail || trailProximity > 0.0;
+            if (nearTrail && !standing && ClearAir(rays.colorClamp))
+            {
+                history = vec4(0.0, 0.0, 0.0, 1.0);
+                count = 0.0;
+            }
+            // At rest each pixel gets a ray of its own every cycle. As those
+            // accumulate, its neighbours carry less of the estimate.
+            float memory = standing ? accumulated : min(count, min(reach, MOVING_MEMORY));
+            float keen = clamp((memory - FLOW_FLOOR) / (MOVING_MEMORY - FLOW_FLOOR), 0.0, 1.0);
+            float own = support / (1.0 + support);
+            current = ReconstructCloud(localPixel, index, blocks.x, scale, count, standing, keen, own, history,
+                rays, proximity, nearTrail, uv, lowResolution, layer);
+            if (!standing && count > 0.0 && (count >= cycle || nearby))
+                ResolveParallax(uv, oldCenter, previousDepth, layer.x, trailProximity, shortfall, history, current);
+        }
         observation = 1.0;
     }
     if (movingPlume && !rays.depthDiscontinuity && !firstView)
@@ -617,7 +751,7 @@ void main()
         color = mix(history, current, weight);
 
         float newDensity = uniformDepth ? layer.y
-            : texelFetch(lowResolutionCloudAverageDensity, source, 0).r;
+            : abs(texelFetch(lowResolutionCloudAverageDensity, source, 0).r);
         if (standing)
         {
             float opacity = 1.0 - color.a;
@@ -634,7 +768,9 @@ void main()
     }
     else if (count == 0.0 || disoccluded || velocityChange > 0.0)
     {
-        float fallbackDensity = textureLod(lowResolutionCloudAverageDensity, sampleUV, 0.0).r;
+        // Reading across opposite signs cancels density at the edge of a plume.
+        ivec2 nearest = clamp(ivec2(rays.nearestDepthLowResUV / invLowResolution), ivec2(0), lowResolution - 1);
+        float fallbackDensity = abs(texelFetch(lowResolutionCloudAverageDensity, nearest, 0).r);
         float replace = count == 0.0 || disoccluded ? 1.0 : velocityChange;
         distance = mix(distance, rays.closestDistance, replace);
         density = mix(density, fallbackDensity, replace);
@@ -672,8 +808,10 @@ void main()
     imageStore(upscaledDistance, pixel, vec4(linearHistory ? -stored : stored));
     imageStore(upscalingInfo, pixel, vec4(float(next) / 255.0));
 
-    if (depth > 0.0 && obstacle == 0.0)
-        color = vec4(0.0, 0.0, 0.0, 1.0);
+    if (through)
+        color = ForegroundCloud(color, depth, localPixel, index, blocks.x, scale, hasVolumetricTrail);
+    if (!through && depth > 0.0 && obstacle == 0.0)
+        return;
 
     if (color == vec4(0.0, 0.0, 0.0, 1.0))
         return;

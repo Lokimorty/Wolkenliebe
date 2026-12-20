@@ -9,6 +9,16 @@
 // HALF_MIN marks a transparent pixel with no velocity.
 #define TRANSPARENT_PIXEL_MOTION_THRESHOLD -1000.0
 
+// Restrict the extra march to nearby objects in flight. Half the camera's
+// altitude keeps the ground out of range as the vehicle comes in to land.
+bool KeepCloudBackground(float distance)
+{
+    float radius = length(uboCloudUpscaling.planetPosition.xyz);
+    float reach = 0.5 * (radius - uboCloudUpscaling.planetRadius);
+    return distance < reach && radius + reach > uboCloudUpscaling.minCloudRadius
+        && radius < uboCloudUpscaling.topAtmosphereRadius;
+}
+
 #include "VolumetricUpscalingCommon.glsl"
 
 #define HALF_MIN VOLUMETRIC_HALF_MIN
@@ -154,11 +164,14 @@ shared vec2 sharedNeighbourMotionVectors[SHARED_NEIGHBOUR_BLOCK_COUNT];
 shared float sharedNeighbourSceneDepth[SHARED_NEIGHBOUR_BLOCK_COUNT];
 // Weighted distance, weighted density, opacity, raw distance.
 shared vec4 sharedLayer[SHARED_NEIGHBOUR_BLOCK_COUNT];
+shared float sharedForeground[SHARED_NEIGHBOUR_BLOCK_COUNT];
 
 // The low two bytes hold local pixel coordinates. Flags occupy the upper bits.
 const uint MISSING_HISTORY = 1u << 16u;
 const uint TRAIL_HIT = 1u << 17u;
 const uint VALID_MOTION = 1u << 18u;
+const uint THROUGH_SURFACE = 1u << 19u;
+const uint CLOUD_AND_TRAIL = 1u << 20u;
 shared uint sharedSite[SHARED_NEIGHBOUR_BLOCK_COUNT];
 
 ivec2 SitePixel(int index)
@@ -238,13 +251,22 @@ void LoadSharedNeighbour(uint threadIndex, ivec2 firstBlock, ivec2 blockCount, i
 
     // A flame can emit light even when half precision rounds transmittance to one.
     sharedNeighbourMotionVectors[threadIndex] = motionVectors;
+    // With a trail, negative density marks a cloud contribution. Without a trail it
+    // holds transmittance up to an opaque surface. Color still covers the whole ray.
     float density = texelFetch(newDensity, blockCoords, 0).r;
+    bool trail = stored < 0.0;
+    bool tagged = floatBitsToInt(density) < 0;
+    sharedForeground[threadIndex] = -density;
+    // Exhaust compositing needs a density even for the hidden cloud. Estimate
+    // its extinction over the distance to the center of scattering.
+    density = tagged && !trail ? (1.0 - color.a) / max(distance, 1.0) : abs(density);
     sharedLayer[threadIndex] = vec4((1.0 - color.a) * vec3(distance, density, 1.0), distance);
 
     uvec2 local = uvec2(pixel - firstBlock * ivec2(multipliers));
     sharedSite[threadIndex] = local.x | (local.y << 8u)
         | (valid ? 0u : MISSING_HISTORY)
-        | (stored < 0.0 ? TRAIL_HIT : 0u)
+        | (trail ? TRAIL_HIT : 0u)
+        | (tagged ? (trail ? CLOUD_AND_TRAIL : THROUGH_SURFACE) : 0u)
         | (validMotionVectors ? VALID_MOTION : 0u);
     sharedNeighbourSceneDepth[threadIndex] = texelFetch(sceneDepthBuffer, pixel, 0).r;
 }
@@ -340,6 +362,7 @@ NeighborhoodData GetNeighborhoodData(float currentDepth, vec2 lowResolutionNewPi
                 if (trusted)
                 {
                     neighboursMatchingDepth++;
+                    result.trail = result.trail || (sharedSite[neighbourIndex] & TRAIL_HIT) != 0u;
 
                     UpdateColorClamp(matchingDepthClamp, neighbourColor);
                     UpdateColorMoments(matchingDepthColorMoments, neighbourColor);
@@ -398,7 +421,8 @@ NeighborhoodData GetNeighborhoodData(float currentDepth, vec2 lowResolutionNewPi
 #define NEURAL_BLOCK_COUNT (NEURAL_BLOCKS_PER_AXIS * NEURAL_BLOCKS_PER_AXIS)
 shared vec4 neuralBlockMaxColor[NEURAL_BLOCK_COUNT];
 shared vec4 neuralBlockMinColor[NEURAL_BLOCK_COUNT];
-shared vec4 neuralBlockSignal[NEURAL_BLOCK_COUNT];
+shared vec2 neuralBlockSignal[NEURAL_BLOCK_COUNT];
+shared uint neuralBlockFlags[NEURAL_BLOCK_COUNT];
 shared vec4 neuralBlockMean[NEURAL_BLOCK_COUNT];
 shared vec4 neuralBlockDeviation[NEURAL_BLOCK_COUNT];
 shared vec2 neuralBlockMotionVectors[NEURAL_BLOCK_COUNT];
@@ -479,21 +503,30 @@ void GatherBlockNeighbourhood(uint threadIndex, ivec2 sharedBlockCount, bool pau
     float edge = smoothstep(0.2, 0.8, agreement);
     float contrast = power / max(0.0001, prior.x * prior.x / count);
     float detail = edge * smoothstep(0.0025, 0.04, contrast);
-    bool complete = (flags & MISSING_HISTORY) == 0u;
-    bool trail = (flags & TRAIL_HIT) != 0u;
-    neuralBlockSignal[threadIndex] = vec4(noise, float(complete), detail, float(trail));
+    neuralBlockSignal[threadIndex] = vec2(noise, detail);
+    neuralBlockFlags[threadIndex] = flags;
     neuralBlockMotionVectors[threadIndex] = motionVectors.vector;
     neuralBlockDistances[threadIndex] = vec2(closestDistance, farthestDistance);
     neuralBlockDepths[threadIndex] = vec2(leastDepth, greatestDepth);
 }
 
-bool BackgroundHorizon(vec3 nearest)
+bool BackgroundHorizon(vec3 nearest, bool trail)
 {
     vec3 planet = uboCloudUpscaling.planetPosition.xyz;
     float radius = uboCloudUpscaling.planetRadius;
-    float horizon2 = dot(planet, planet) - radius * radius;
+    float camera2 = dot(planet, planet);
     float range2 = dot(nearest, nearest);
 
+    // A ray from inside the layer leaves it before hitting distant ground
+    // below the cloud base. The same terrain must not cut a plume in front of it.
+    float base = uboCloudUpscaling.minCloudRadius;
+    float top = uboCloudUpscaling.maxCloudRadius;
+    vec3 ground = nearest - planet;
+    if (range2 > CLOUD_REFERENCE_DEPTH * CLOUD_REFERENCE_DEPTH && (trail || camera2 >= base * base)
+        && camera2 <= top * top && dot(ground, ground) < base * base)
+        return true;
+
+    float horizon2 = camera2 - radius * radius;
     vec2 slope = vec2(global.camera.inverseProjection[0].x, global.camera.inverseProjection[1].y);
     vec2 block = uboCloudUpscaling.invScreenResolution * uboCloudUpscaling.upscalingMultipliers;
     float span = 4.0 * radius * length(block * slope);
@@ -514,21 +547,22 @@ bool BackgroundHorizon(vec3 nearest)
     return threshold * (horizon2 / (1.0 + threshold) - range2) <= tolerance;
 }
 
-bool GetBlockNeighborhoodData(float currentDepth, vec2 lowResolutionNewPixelUV, ivec2 inRegion,
-                              vec2 uv, mat4 inverseViewProjection, bool trails,
-                              ivec2 sharedBlockCount, out NeighborhoodData result)
+bool GetBlockNeighborhoodData(float currentDepth, vec2 lowResolutionNewPixelUV, int block,
+                              vec2 uv, mat4 inverseViewProjection, out NeighborhoodData result)
 {
     currentDepth = max(currentDepth, DIVISION_EPSILON);
-    int block = (inRegion.x - 1) + (inRegion.y - 1) * (sharedBlockCount.x - 2);
+    uint flags = neuralBlockFlags[block];
     vec2 depths = neuralBlockDepths[block];
-    if (abs(depths.x - currentDepth) / currentDepth >= UPSCALING_NEIGHBOURHOOD_DEPTH_THRESHOLD
-        || abs(depths.y - currentDepth) / currentDepth >= UPSCALING_NEIGHBOURHOOD_DEPTH_THRESHOLD)
+    // An outline cannot split the background when the rays on both sides reached it.
+    if ((flags & THROUGH_SURFACE) == 0u && max(abs(depths.x - currentDepth), abs(depths.y - currentDepth))
+        >= currentDepth * UPSCALING_NEIGHBOURHOOD_DEPTH_THRESHOLD)
     {
         vec3 terrain = getWorldPosition(uv, max(depths.y, currentDepth), inverseViewProjection);
         float clearance = 2.0 * neuralBlockDistances[block].y;
-        bool hidden = !trails && neuralBlockMaxColor[block].a <= 0.02
+        bool trail = (flags & TRAIL_HIT) != 0u;
+        bool hidden = !trail && neuralBlockMaxColor[block].a <= 0.02
             && dot(terrain, terrain) > clearance * clearance;
-        if (!hidden && !BackgroundHorizon(terrain))
+        if (!hidden && !BackgroundHorizon(terrain, trail))
             return false;
     }
 
@@ -540,9 +574,9 @@ bool GetBlockNeighborhoodData(float currentDepth, vec2 lowResolutionNewPixelUV, 
     result.closestDistance = neuralBlockDistances[block].x;
     result.farthestDistance = neuralBlockDistances[block].y;
     result.noise = neuralBlockSignal[block].x;
-    result.complete = neuralBlockSignal[block].y > 0.0;
-    result.detail = neuralBlockSignal[block].z;
-    result.trail = neuralBlockSignal[block].w > 0.0;
+    result.complete = (flags & MISSING_HISTORY) == 0u;
+    result.detail = neuralBlockSignal[block].y;
+    result.trail = (flags & TRAIL_HIT) != 0u;
     result.colorMean = neuralBlockMean[block];
     result.colorStandardDeviation = neuralBlockDeviation[block];
     return true;
